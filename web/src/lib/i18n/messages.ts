@@ -131,6 +131,7 @@ export interface Messages {
 	'leave.body': string;
 	'leave.confirm': string;
 	'leave.stay': string;
+	'save.signedOut': string;
 
 	// ── Share panel (SharePanel.svelte) ──
 	'share.heading': string;
@@ -748,6 +749,8 @@ const enGB: Messages = {
 	'leave.body': 'Your latest edits are not saved. If you leave this page, you lose them.',
 	'leave.confirm': 'Leave',
 	'leave.stay': 'Stay on this page',
+	'save.signedOut':
+		'Your sign-in ended and your edits are not saved. Do not leave this page. In a browser, open Zarparia in a new tab, sign in, then press Retry here.',
 
 	'share.heading': 'Share this trip',
 	'share.linkSharing': 'Link sharing',
@@ -1346,6 +1349,8 @@ const ptBR: Messages = {
 	'leave.body': 'Suas últimas edições não foram salvas. Se você sair desta página, vai perdê-las.',
 	'leave.confirm': 'Sair',
 	'leave.stay': 'Ficar nesta página',
+	'save.signedOut':
+		'Sua sessão terminou e suas edições não foram salvas. Não saia desta página. Em um navegador, abra o Zarparia em uma nova aba, entre na sua conta e depois pressione Tentar de novo aqui.',
 
 	'share.heading': 'Compartilhar esta viagem',
 	'share.linkSharing': 'Compartilhar por link',

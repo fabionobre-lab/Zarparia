@@ -53,6 +53,23 @@ describe('offline copy', () => {
 		);
 	});
 
+	it('save.signedOut uses the approved text, and the guide tells the same', () => {
+		expect(catalogs['en-GB']['save.signedOut']).toBe(
+			'Your sign-in ended and your edits are not saved. Do not leave this page. In a browser, open Zarparia in a new tab, sign in, then press Retry here.'
+		);
+		expect(catalogs['pt-BR']['save.signedOut']).toBe(
+			'Sua sessão terminou e suas edições não foram salvas. Não saia desta página. Em um navegador, abra o Zarparia em uma nova aba, entre na sua conta e depois pressione Tentar de novo aqui.'
+		);
+		for (const loc of LOCALES) expect(BANNED.test(catalogs[loc]['save.signedOut'])).toBe(false);
+		const body = (l: 'en-GB' | 'pt-BR') =>
+			guide[l].groups
+				.flatMap((g) => g.entries)
+				.flatMap((e) => e.body)
+				.join(' ');
+		expect(body('en-GB')).toContain('If your sign-in ends while you edit');
+		expect(body('pt-BR')).toContain('Se a sua sessão terminar enquanto você edita');
+	});
+
 	it('no guide or catalog text promises offline sync or saved edits', () => {
 		const hits = texts().filter((s) => BANNED.test(s));
 		expect(hits).toEqual([]);
@@ -66,7 +83,8 @@ describe('offline copy', () => {
 				'leave.title',
 				'leave.body',
 				'leave.confirm',
-				'leave.stay'
+				'leave.stay',
+				'save.signedOut'
 			] as const) {
 				expect(catalogs[loc][k].trim().length).toBeGreaterThan(0);
 			}

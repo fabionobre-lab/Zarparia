@@ -18,6 +18,8 @@ import { pruneEmpty } from '$lib/editor/factories';
 import { validateTripDoc, type TripDoc } from '$lib/validateTrip';
 import type { Trip } from '$lib/trip-engine';
 import {
+	GET_TIMEOUT_MS,
+	MAX_LOST_BODIES,
 	PUT_TIMEOUT_MS,
 	clearUnsaved,
 	markUnsaved,
@@ -62,9 +64,21 @@ export interface AutosaveEnv {
 	fetch: (input: string, init?: RequestInit) => Promise<Response>;
 	/** Plain copy of the draft. The page passes `$state.snapshot`. */
 	snapshot: (value: Trip) => Trip;
-	/** Called after every change of status or errors. */
-	onChange?: (status: SaveStatus, errors: string[]) => void;
+	/**
+	 * Called after every change of status or errors. `httpStatus` is the HTTP
+	 * status of the last failed save, or null (see the `httpStatus` getter).
+	 */
+	onChange?: (status: SaveStatus, errors: string[], httpStatus: number | null) => void;
 }
+
+/**
+ * Result of the check after a 409:
+ * - `current`: the stored doc equals the body just sent.
+ * - `lost`: the stored doc equals an earlier body whose response was lost.
+ * - `different`: someone else wrote the trip (a real conflict).
+ * - `unknown`: the check itself failed, so nothing is known.
+ */
+type AdoptResult = 'current' | 'lost' | 'different' | 'unknown';
 
 export function createAutosaveCore(
 	tripId: string,
@@ -91,18 +105,30 @@ export function createAutosaveCore(
 	// An edit landed while a PUT was in flight — save again once it settles, so
 	// the last keystroke is never the one that gets dropped.
 	let rerun = false;
-	// Body of the last PUT that failed with a network error (or hit the time
-	// limit). That PUT may still have committed on the server while its response
-	// was lost. If the next PUT then gets a 409, `adoptIfCommitted` tells that
-	// case from a real conflict.
-	let maybeLost: string | null = null;
+	// Bodies of the PUTs that failed with a network error (or hit the time
+	// limit), oldest first, at most MAX_LOST_BODIES. Any of them may still have
+	// committed on the server while its response was lost. If a later PUT then
+	// gets a 409, `adoptIfCommitted` tells that case from a real conflict. One
+	// slot is not enough: two failures in a row would hide the first body.
+	let lostBodies: string[] = [];
+	// HTTP status of the last failed save. Null after a network failure, a
+	// success, or while a save runs.
+	let httpStatus: number | null = null;
+	// Controller of the 409 check GET, so `dispose()` can stop it.
+	let checkCtrl: AbortController | null = null;
 
 	function setStatus(s: SaveStatus, e?: string[]): void {
 		if (disposed) return;
 		status = s;
 		if (e) errors = e;
 		markUnsaved(token, s);
-		env.onChange?.(status, errors);
+		env.onChange?.(status, errors, httpStatus);
+	}
+
+	function rememberLost(body: string): void {
+		if (lostBodies[lostBodies.length - 1] === body) return;
+		lostBodies.push(body);
+		if (lostBodies.length > MAX_LOST_BODIES) lostBodies.shift();
 	}
 
 	/** Resolve `settled()` waiters once no save is pending or running. */
@@ -113,32 +139,53 @@ export function createAutosaveCore(
 		w.forEach((resolve) => resolve(status));
 	}
 
-	/** After a 409: did one of our own bodies already land? If so, adopt its baseline. */
-	async function adoptIfCommitted(
-		current: string,
-		signal: AbortSignal
-	): Promise<'current' | 'lost' | null> {
-		if (!maybeLost) return null;
+	/**
+	 * After a 409: did one of our own bodies already land? If so, adopt its
+	 * baseline. The GET has its own controller and time limit, so a slow PUT does
+	 * not eat its time, and a failed GET reads as `unknown`, never as a conflict.
+	 */
+	async function adoptIfCommitted(current: string): Promise<AdoptResult> {
+		// No earlier failure: a plain 409 is a real conflict, as before. No GET.
+		if (lostBodies.length === 0) return 'different';
+		const ctrl = new AbortController();
+		checkCtrl = ctrl;
+		const limit = setTimeout(() => ctrl.abort(), GET_TIMEOUT_MS);
 		try {
-			const res = await env.fetch(`/api/trips/${tripId}`, { signal });
-			if (!res.ok || disposed) return null;
+			const res = await env.fetch(`/api/trips/${tripId}`, { signal: ctrl.signal });
+			if (disposed) return 'unknown';
+			if (!res.ok) {
+				// A 401 here means that the session ended: report it like a failed PUT.
+				httpStatus = res.status;
+				return 'unknown';
+			}
 			const data = (await res.json()) as { doc?: Trip; updatedAt?: string };
 			// The page may have dropped this instance while the body was read: its
 			// `getTrip` can now return another trip's draft.
-			if (disposed) return null;
-			if (!data.doc || !data.updatedAt) return null;
-			const which = sameDocIgnoringIds(data.doc, current)
-				? 'current'
-				: sameDocIgnoringIds(data.doc, maybeLost)
-					? 'lost'
-					: null;
-			if (!which) return null;
+			if (disposed) return 'unknown';
+			if (!data.doc || !data.updatedAt) return 'unknown';
+			const doc = data.doc;
+			let matched: string | null = null;
+			let which: AdoptResult = 'different';
+			if (sameDocIgnoringIds(doc, current)) {
+				matched = current;
+				which = 'current';
+			} else {
+				const hit = lostBodies.find((b) => sameDocIgnoringIds(doc, b));
+				if (hit !== undefined) {
+					matched = hit;
+					which = 'lost';
+				}
+			}
+			if (matched === null) return 'different';
 			base = data.updatedAt;
-			adoptEntityIds(getTrip(), data.doc);
-			lastSentBody = which === 'current' ? current : maybeLost;
+			adoptEntityIds(getTrip(), doc);
+			lastSentBody = matched;
 			return which;
 		} catch {
-			return null;
+			return 'unknown';
+		} finally {
+			clearTimeout(limit);
+			if (checkCtrl === ctrl) checkCtrl = null;
 		}
 	}
 
@@ -166,6 +213,7 @@ export function createAutosaveCore(
 			return;
 		}
 		inFlight = true;
+		httpStatus = null;
 		setStatus('saving', []);
 		// A hung request (a connection that reports online but carries nothing)
 		// must end as an error with Retry, not stay "Saving…" for minutes.
@@ -192,33 +240,45 @@ export function createAutosaveCore(
 				// keep stable.
 				if (data.doc) adoptEntityIds(getTrip(), data.doc);
 				lastSentBody = body;
-				maybeLost = null;
+				lostBodies = [];
 				setStatus('saved');
 			} else if (res.status === 409) {
-				const adopted = await adoptIfCommitted(body, ctrl.signal);
+				// The PUT answered. Its time limit ends here, and the GET gets its own.
+				clearTimeout(limit);
+				httpStatus = 409;
+				const adopted = await adoptIfCommitted(body);
 				if (disposed) return;
 				if (adopted === 'current') {
-					maybeLost = null;
+					lostBodies = [];
+					httpStatus = null;
 					setStatus('saved');
 				} else if (adopted === 'lost') {
 					// Our earlier PUT landed; the draft has newer edits. Send them
 					// again on the new baseline.
-					maybeLost = null;
+					lostBodies = [];
+					httpStatus = null;
 					rerun = true;
-				} else {
+				} else if (adopted === 'different') {
 					setStatus('conflict');
 					rerun = false;
+				} else {
+					// The check failed, so nothing is known. Never claim a conflict
+					// here: show "Not saved" with Retry, and keep `lostBodies` for the
+					// next 409.
+					setStatus('error', []);
 				}
 			} else {
 				const failed = (await res.json().catch(() => ({}))) as {
 					error?: string;
 					details?: string[];
 				};
+				httpStatus = res.status;
 				setStatus('error', failed.details ?? [failed.error ?? `Save failed (${res.status}).`]);
 			}
 		} catch {
 			if (disposed) return;
-			maybeLost = body;
+			rememberLost(body);
+			httpStatus = null;
 			// No text here. The page does not render `errors` for this status, and
 			// a promise like "your edits are still here" is not backed by storage.
 			setStatus('error', []);
@@ -279,6 +339,10 @@ export function createAutosaveCore(
 	function dispose(): void {
 		disposed = true;
 		cancel();
+		// Stop a running 409 check GET at once, so that it does not run on for up
+		// to GET_TIMEOUT_MS. The `disposed` checks stop any status change after it.
+		checkCtrl?.abort();
+		checkCtrl = null;
 		clearUnsaved(token);
 		const w = waiters;
 		waiters = [];
@@ -300,6 +364,10 @@ export function createAutosaveCore(
 		},
 		get errors() {
 			return errors;
+		},
+		/** HTTP status of the last failed save; null after a network failure or a success. */
+		get httpStatus() {
+			return httpStatus;
 		},
 		schedule,
 		flush,

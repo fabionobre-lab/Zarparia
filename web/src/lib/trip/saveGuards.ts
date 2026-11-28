@@ -47,11 +47,23 @@ export function chipKey(status: SaveStatus, online: boolean): SaveChipKey | null
 	}
 }
 
-/** Delays (ms after the reconnect signal) of the bounded retry. The list ends: no loop. */
-export const retryDelays: readonly number[] = [0, 3000, 15000];
-
 /** Time limit for one save request. A hung request then ends as `error`, with Retry. */
 export const PUT_TIMEOUT_MS = 15000;
+
+/** Time limit for the check GET after a 409. It has its own timer, not the PUT's. */
+export const GET_TIMEOUT_MS = 10000;
+
+/** How many bodies of failed PUTs the autosave keeps for the check after a 409. */
+export const MAX_LOST_BODIES = 5;
+
+/**
+ * Delays (ms after the reconnect signal) of the bounded retry. The list ends: no
+ * loop. One save can take PUT_TIMEOUT_MS for the PUT plus GET_TIMEOUT_MS for the
+ * check after a 409, so 25 s. The last delay is that plus 5 s, so that a first
+ * retry that hangs has ended before the last one fires. Else the last retry
+ * finds the status `saving` and is skipped.
+ */
+export const retryDelays: readonly number[] = [0, 3000, PUT_TIMEOUT_MS + GET_TIMEOUT_MS + 5000];
 
 /** Only a network or server error is worth an automatic retry. */
 export function shouldRetryOnReconnect(status: SaveStatus): boolean {
