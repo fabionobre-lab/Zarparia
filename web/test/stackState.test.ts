@@ -58,3 +58,16 @@ describe('offlineBarVisible', () => {
 		expect(offlineBarVisible(false, 'error', false)).toBe(true);
 	});
 });
+
+describe('pinned implies mounted', () => {
+	// The page mounts the stack when `canEdit && (editing || status !== 'clean')`
+	// and publishes --status-h only when `canEdit && stackPinned(...)`. A
+	// pinned stack must always be a mounted one, or a stale height leaks out.
+	it('never pins the stack for a status that does not mount it', () => {
+		for (const editing of [true, false])
+			for (const s of ALL) {
+				const mounted = editing || s !== 'clean';
+				if (stackPinned(editing, s)) expect(mounted, `${editing} ${s}`).toBe(true);
+			}
+	});
+});

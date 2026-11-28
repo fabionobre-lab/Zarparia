@@ -508,7 +508,9 @@
 	   invalid list from covering the screen: the stack scrolls inside. */
 	.status-stack {
 		position: static;
+		max-height: 40vh;
 		max-height: 40dvh;
+		overflow-x: hidden;
 		overflow-y: auto;
 		background: var(--surface-sunken);
 		padding: 0.3rem 0;
@@ -520,6 +522,11 @@
 		position: sticky;
 		top: 0;
 		z-index: 1001;
+	}
+	/* A long word in an invalid message wraps, so the stack never scrolls
+	   sideways. */
+	.status-stack li {
+		overflow-wrap: anywhere;
 	}
 	.status-stack > .editbar,
 	.status-stack > .banner {
