@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack, onDestroy } from 'svelte';
-	import { slide } from 'svelte/transition';
+	import { safeSlide } from '$lib/safeSlide';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import {
 		type Trip,
@@ -547,9 +547,14 @@
 	let daynavStuck = $state(false);
 	$effect(() => {
 		if (!sentinelEl || typeof IntersectionObserver === 'undefined') return;
-		const obs = new IntersectionObserver(([entry]) => (daynavStuck = !entry.isIntersecting), {
-			threshold: 0
-		});
+		// A target with no box (the nav is display:none at 960px and wider) reports
+		// "not intersecting". Its height is 0, so it never counts as stuck. The
+		// sentinel is 1px high when it is shown.
+		const obs = new IntersectionObserver(
+			([entry]) =>
+				(daynavStuck = !entry.isIntersecting && entry.boundingClientRect.height > 0),
+			{ threshold: 0 }
+		);
 		obs.observe(sentinelEl);
 		return () => obs.disconnect();
 	});
@@ -1139,7 +1144,7 @@
 								{@const delta = Math.abs((trip.budget ?? 0) - estTotal)}
 								<div
 									class="budget-remain"
-									transition:slide={{ duration: prefersReducedMotion.current ? 0 : 160 }}
+									transition:safeSlide={{ duration: prefersReducedMotion.current ? 0 : 160 }}
 								>
 									{money(delta)}
 									{budgetState === 'over' ? uiText.budgetOver : uiText.budgetLeft}
@@ -1195,7 +1200,7 @@
 		{#if daynavStuck && current}
 			<div
 				class="daynav-context"
-				transition:slide={{ duration: prefersReducedMotion.current ? 0 : 180 }}
+				transition:safeSlide={{ duration: prefersReducedMotion.current ? 0 : 180 }}
 			>
 				<span class="dnc-trip">{stuckTripTitle}</span>
 				<span class="dnc-sep" aria-hidden="true">·</span>
@@ -2007,9 +2012,10 @@
 			padding-left: 24px;
 			padding-right: 24px;
 		}
-		/* The day strip is hidden up here, so its stuck context line can never
-		   render — but the trip title it carries is the sidebar's job at this width
-		   anyway. */
+		/* The day strip is hidden up here, so its stuck context line is never
+		   painted. The trip title it carries is the sidebar's job at this width.
+		   The nav still mounts in the DOM, so the observer ignores a sentinel with
+		   no box, and safeSlide skips the slide for a node with no box. */
 		/* The unmatched-photos card shares the .day-photos class with the day-level
 		   card that now lives in TripDay, and inherited this margin from TripDay's
 		   desktop grid rules. Preserved verbatim so the extraction changes nothing

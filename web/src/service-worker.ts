@@ -2,6 +2,7 @@
 /// <reference lib="webworker" />
 import { build, files, prerendered, version } from '$service-worker';
 import { RUNTIME_CACHE, PHOTOS_CACHE } from '$lib/cacheNames';
+import { mayServeHomeFallback } from '$lib/swRouting';
 
 // SvelteKit auto-registers this worker.
 //
@@ -145,11 +146,16 @@ sw.addEventListener('fetch', (event) => {
 
 	// Pages/navigations (dynamic SSR): network-first, cache into the durable runtime
 	// cache, and fall back to the last cached copy — then '/' — when offline.
+	// Only a navigation gets the '/' fallback. Any other fetch (for example a
+	// SvelteKit `__data.json` read) would parse that HTML as data and log
+	// `SyntaxError: Unexpected token '<'`. It must fail as a real network error,
+	// so SvelteKit handles the error (a click falls back to a full navigation).
 	event.respondWith(
 		(async () => {
 			try {
 				return await networkFirst(RUNTIME, req);
-			} catch {
+			} catch (err) {
+				if (!mayServeHomeFallback(req.mode)) throw err;
 				const home = await caches.match('/');
 				if (home) return home;
 				throw new Error('offline and not cached');
