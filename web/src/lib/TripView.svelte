@@ -550,13 +550,29 @@
 		// A target with no box (the nav is display:none at 960px and wider) reports
 		// "not intersecting". Its height is 0, so it never counts as stuck. The
 		// sentinel is 1px high when it is shown.
+		// The last entry holds the newest state.
 		const obs = new IntersectionObserver(
-			([entry]) =>
-				(daynavStuck = !entry.isIntersecting && entry.boundingClientRect.height > 0),
+			(entries) => {
+				const entry = entries[entries.length - 1];
+				daynavStuck = !entry.isIntersecting && entry.boundingClientRect.height > 0;
+			},
 			{ threshold: 0 }
 		);
-		obs.observe(sentinelEl);
-		return () => obs.disconnect();
+		const target = sentinelEl;
+		obs.observe(target);
+		// A resize across 960px gives the sentinel a box, or takes it away, but the
+		// observer sends no new entry for that. Observe again to get a fresh entry,
+		// so a scrolled page that narrows below 960px shows the stuck state at once.
+		const wide = window.matchMedia('(min-width: 960px)');
+		const reobserve = () => {
+			obs.unobserve(target);
+			obs.observe(target);
+		};
+		wide.addEventListener('change', reobserve);
+		return () => {
+			wide.removeEventListener('change', reobserve);
+			obs.disconnect();
+		};
 	});
 	// Short label for the second line shown inside the day nav once it's stuck:
 	// "Mon 20 · Arrival & the Old Town" (weekday + day number · day title).
