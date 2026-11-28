@@ -477,7 +477,7 @@ describe('autosave core', () => {
 			const sent: string[] = [];
 			let putN = 0;
 			const failures = MAX_LOST_BODIES + 1;
-			const { core, trip } = setup(async (call) => {
+			const { core, trip, calls } = setup(async (call) => {
 				if (isPut(call)) {
 					putN += 1;
 					sent.push(call.init!.body as string);
@@ -497,8 +497,39 @@ describe('autosave core', () => {
 			await tick();
 			// The stored doc is the first body. It was dropped from the list, so this
 			// is a real difference.
+			expect(puts(calls)).toHaveLength(failures + 1);
+			expect(gets(calls)).toHaveLength(1);
 			expect(core.status).toBe('conflict');
 			core.dispose();
+		});
+
+		it('does not call onChange when disposed after the GET headers, before the body', async () => {
+			let putN = 0;
+			let releaseJson!: (v: unknown) => void;
+			const sent: string[] = [];
+			const { core, changes } = setup(async (call) => {
+				if (isPut(call)) {
+					putN += 1;
+					sent.push(call.init!.body as string);
+					if (putN === 1) throw new TypeError('network');
+					return json({ error: 'changed' }, 409);
+				}
+				return {
+					ok: true,
+					status: 200,
+					json: () => new Promise((r) => (releaseJson = r))
+				} as unknown as Response;
+			});
+			core.schedule(0);
+			await tick();
+			core.retry();
+			await tick(); // PUT2 got 409; the GET headers arrived; the body waits
+			expect(releaseJson).toBeTypeOf('function');
+			const before = changes.length;
+			core.dispose();
+			releaseJson({ doc: JSON.parse(sent[0]), updatedAt: 'U2' });
+			await tick(GET_TIMEOUT_MS * 2);
+			expect(changes.length).toBe(before);
 		});
 
 		it('keeps one copy of a body that failed twice in a row', async () => {
@@ -556,9 +587,10 @@ describe('autosave core', () => {
 	});
 
 	describe('no timers left and no calls after dispose', () => {
-		const paths: [string, (call: Call, n: number) => Promise<Response>][] = [
-			['success', async () => json({ updatedAt: 'U1' })],
-			['plain 409', async () => json({ error: 'changed' }, 409)],
+		// [name, handler, number of the fetch call that the dispose test holds]
+		const paths: [string, (call: Call, n: number) => Promise<Response>, number][] = [
+			['success', async () => json({ updatedAt: 'U1' }), 1],
+			['plain 409', async () => json({ error: 'changed' }, 409), 1],
 			[
 				'409 with a check GET',
 				async (call, n) => {
@@ -567,18 +599,20 @@ describe('autosave core', () => {
 						return json({ error: 'changed' }, 409);
 					}
 					return json({ doc: makeTrip('Other'), updatedAt: 'U9' });
-				}
+				},
+				3 // PUT1 fails, PUT2 gets 409, call 3 is the check GET
 			],
 			[
 				'failure',
 				async () => {
 					throw new TypeError('network');
-				}
+				},
+				1
 			],
-			['server error', async () => json({ error: 'boom' }, 500)]
+			['server error', async () => json({ error: 'boom' }, 500), 1]
 		];
 
-		for (const [name, handler] of paths) {
+		for (const [name, handler, holdAt] of paths) {
 			it(`leaves no pending timer after the save resolves: ${name}`, async () => {
 				const { core } = setup(handler);
 				core.schedule(0);
@@ -594,12 +628,17 @@ describe('autosave core', () => {
 			it(`never calls onChange after dispose: ${name}`, async () => {
 				let release!: () => void;
 				const gate = new Promise<void>((r) => (release = r));
-				const { core, changes } = setup(async (call, n) => {
-					await gate;
+				const { core, calls, changes } = setup(async (call, n) => {
+					if (n === holdAt) await gate;
 					return handler(call, n);
 				});
 				core.schedule(0);
 				await tick();
+				if (holdAt > 1) {
+					core.retry();
+					await tick();
+				}
+				expect(calls).toHaveLength(holdAt); // the held call has started
 				const before = changes.length;
 				core.dispose();
 				release();
@@ -644,6 +683,57 @@ describe('autosave core', () => {
 			await tick();
 			expect(core.status).toBe('saved');
 			expect(core.httpStatus).toBeNull();
+			core.dispose();
+		});
+
+		it('is null after an undo back to the saved text that follows a 401', async () => {
+			let n = 0;
+			const { core, trip } = setup(async () => {
+				n += 1;
+				return n === 1 ? json({ updatedAt: 'U1' }) : json({ error: 'Unauthorized' }, 401);
+			});
+			core.schedule(0);
+			await tick();
+			expect(core.status).toBe('saved');
+			const saved = trip.title;
+			trip.title = { en: 'Edit' };
+			core.schedule(0);
+			await tick();
+			expect(core.httpStatus).toBe(401);
+			trip.title = saved; // undo: the body equals the last saved body, so no PUT
+			core.schedule(0);
+			await tick();
+			expect(core.status).toBe('saved');
+			expect(core.httpStatus).toBeNull();
+			expect(n).toBe(2);
+			core.dispose();
+		});
+
+		it('is null when the 409 check GET fails on the network', async () => {
+			let putN = 0;
+			const { core } = setup(async (call) => {
+				if (isPut(call)) {
+					putN += 1;
+					if (putN === 1) throw new TypeError('network');
+					return json({ error: 'changed' }, 409);
+				}
+				throw new TypeError('network');
+			});
+			core.schedule(0);
+			await tick();
+			core.retry();
+			await tick();
+			expect(core.status).toBe('error');
+			expect(core.httpStatus).toBeNull();
+			core.dispose();
+		});
+
+		it('is 409 on a conflict', async () => {
+			const { core } = setup(async () => json({ error: 'changed' }, 409));
+			core.schedule(0);
+			await tick();
+			expect(core.status).toBe('conflict');
+			expect(core.httpStatus).toBe(409);
 			core.dispose();
 		});
 

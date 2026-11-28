@@ -111,8 +111,10 @@ export function createAutosaveCore(
 	// gets a 409, `adoptIfCommitted` tells that case from a real conflict. One
 	// slot is not enough: two failures in a row would hide the first body.
 	let lostBodies: string[] = [];
-	// HTTP status of the last failed save. Null after a network failure, a
-	// success, or while a save runs.
+	// HTTP status of the last failed save. It is null after a network failure,
+	// after a success, while a save runs, and after a failed 409 check that got
+	// no HTTP answer. A 409 check GET that answers with an error status (a 401,
+	// for example) sets that status.
 	let httpStatus: number | null = null;
 	// Controller of the 409 check GET, so `dispose()` can stop it.
 	let checkCtrl: AbortController | null = null;
@@ -195,6 +197,9 @@ export function createAutosaveCore(
 			rerun = true;
 			return;
 		}
+		// A new save attempt: forget the status of the last one. An undo back to
+		// the saved text then reads "saved" with no old 401.
+		httpStatus = null;
 		const clean = pruneEmpty(env.snapshot(getTrip())) as TripDoc | undefined;
 		if (!clean) {
 			setStatus('invalid', ['The trip is empty.']);
@@ -245,20 +250,20 @@ export function createAutosaveCore(
 			} else if (res.status === 409) {
 				// The PUT answered. Its time limit ends here, and the GET gets its own.
 				clearTimeout(limit);
-				httpStatus = 409;
+				// `httpStatus` is null here (reset when the save started). Only a
+				// failed check GET with an HTTP answer sets it.
 				const adopted = await adoptIfCommitted(body);
 				if (disposed) return;
 				if (adopted === 'current') {
 					lostBodies = [];
-					httpStatus = null;
 					setStatus('saved');
 				} else if (adopted === 'lost') {
 					// Our earlier PUT landed; the draft has newer edits. Send them
 					// again on the new baseline.
 					lostBodies = [];
-					httpStatus = null;
 					rerun = true;
 				} else if (adopted === 'different') {
+					httpStatus = 409;
 					setStatus('conflict');
 					rerun = false;
 				} else {
