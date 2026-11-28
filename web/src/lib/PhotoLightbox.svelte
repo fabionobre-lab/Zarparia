@@ -275,7 +275,7 @@
 	.overlay {
 		position: fixed;
 		inset: 0;
-		z-index: 1000;
+		z-index: 1040; /* above the status stack and BottomBar (1001), below the toast (1050) and sheets (1100+) */
 		display: flex;
 		align-items: center;
 		justify-content: center;

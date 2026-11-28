@@ -17,6 +17,7 @@
 	import ConfirmDialog from '$lib/dialog/ConfirmDialog.svelte';
 	import OfflineBar from '$lib/trip/OfflineBar.svelte';
 	import { isOnline } from '$lib/online.svelte';
+	import { offlineBarVisible, stackPinned } from '$lib/trip/stackState';
 	import { chipKey, createReconnectRetry } from '$lib/trip/saveGuards';
 	let { data } = $props();
 
@@ -124,8 +125,13 @@
 	function onReconnectSignal() {
 		if (canEdit && isOnline()) reconnect.trigger();
 	}
+	// On `hidden` and `pagehide`, send a pending edit now: iOS can freeze or
+	// end a hidden tab before the debounce fires. Best effort only. A frozen
+	// page can suspend the request, and the time limit then ends it as `error`.
+	// `flush()` does nothing when no edit is pending.
 	function onVisibility() {
 		if (document.visibilityState === 'visible') onReconnectSignal();
+		else if (document.visibilityState === 'hidden') autosave.flush();
 	}
 	onDestroy(() => {
 		reconnect.cancel();
@@ -303,10 +309,16 @@
 	<title>{pageTitle}</title>
 </svelte:head>
 
-<svelte:window onkeydown={onWindowKeydown} ononline={onReconnectSignal} />
+<svelte:window onkeydown={onWindowKeydown} ononline={onReconnectSignal} onpagehide={() => autosave.flush()} />
 <svelte:document onvisibilitychange={onVisibility} />
 
-<div class="page" class:editing style:--status-h="{statusH}px">
+<!-- --status-h is the height of the PINNED stack only. An unpinned or absent
+     stack gives 0px, so the day strip in TripView sits at the top. -->
+<div
+	class="page"
+	class:editing
+	style:--status-h="{canEdit && stackPinned(editing, autosave.status) ? statusH : 0}px"
+>
 	<div class="bar">
 		<a class="back" href="/">{t('tripbar.allTrips')}</a>
 		<div class="actions">
@@ -326,10 +338,12 @@
 	</div>
 
 	{#if canEdit && (editing || autosave.status !== 'clean')}
-		<!-- Sticky, so the save chip, Retry and the banners stay in view while the
-		     user edits far down a long trip (audit U4-02). -->
-		<div class="status-stack" bind:clientHeight={statusH}>
-			{#if editing && !isOnline()}
+		<!-- Pinned (sticky) in edit mode, and in view mode while a save waits,
+		     runs, failed, is invalid or met a conflict, so the save chip, Retry and
+		     the banners stay in view (audit U4-02). After "Saved" in view mode the
+		     stack stays in the page flow and scrolls away (decision D3). -->
+		<div class="status-stack" class:pinned={stackPinned(editing, autosave.status)} bind:clientHeight={statusH}>
+			{#if offlineBarVisible(editing, autosave.status, isOnline())}
 				<OfflineBar />
 			{/if}
 			<div class="editbar">
@@ -487,18 +501,25 @@
 			max-width: none;
 		}
 	}
-	/* Pinned to the top while the page scrolls. Its height is published as
-	   --status-h; the day strip in TripView sits below it. The z-index is above
-	   the day strip (1000) so the two never overlap. */
+	/* In the page flow by default. With .pinned it stays at the top while the
+	   page scrolls. Its pinned height is published as --status-h, and the day
+	   strip in TripView sits below it. The z-index is above the day strip
+	   (1000) and below the photo lightbox (1040). The height limit keeps a long
+	   invalid list from covering the screen: the stack scrolls inside. */
 	.status-stack {
-		position: sticky;
-		top: 0;
-		z-index: 1001;
+		position: static;
+		max-height: 40dvh;
+		overflow-y: auto;
 		background: var(--surface-sunken);
 		padding: 0.3rem 0;
 		display: flex;
 		flex-direction: column;
 		gap: 0.4rem;
+	}
+	.status-stack.pinned {
+		position: sticky;
+		top: 0;
+		z-index: 1001;
 	}
 	.status-stack > .editbar,
 	.status-stack > .banner {
