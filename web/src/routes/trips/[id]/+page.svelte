@@ -144,14 +144,15 @@
 		autosave.dispose();
 	});
 
-	// Don't leave a debounced edit unsaved on the way out. If the edit is still
-	// unsaved after that (the save failed, or the draft is invalid), ask first:
-	// `flush()` has nothing to send in those states, so the edit would be lost
-	// with no sign. Leaving the site is covered by `beforeunload` below.
-	// One rule for every in-app leave: `leaveAction` (leaveDecision.ts). A
-	// conflict asks too (owner decision D1). A cancelled Back or Forward press is
-	// replayed with `window.history.go`, so no new entry is pushed (D4). Note:
-	// `history` in this file is the undo store, so always write `window.history`.
+	// Don't leave a debounced edit unsaved on the way out. One rule decides every
+	// in-app leave: `leaveAction` (leaveDecision.ts). A pending or running save
+	// is waited for. If the draft still holds edits that the server does not
+	// have (the save failed, the draft is invalid, or a conflict halted saving,
+	// owner decision D1), ask first: `flush()` has nothing to send in those
+	// states, so the edit would be lost with no sign. Leaving the site is covered
+	// by `beforeunload` below. A cancelled Back or Forward press is replayed with
+	// `window.history.go`, so no new entry is pushed (D4). Note: `history` in
+	// this file is the undo store, so always write `window.history`.
 	let leaveOpen = $state(false);
 	let leaveTo: LeaveTarget | null = null;
 	let leaveConfirmed = false;
@@ -160,10 +161,13 @@
 	// tap during the wait replaces the first, so the last target wins.
 	let pendingTarget: LeaveTarget | null = null;
 	let replayTimer: ReturnType<typeof setTimeout> | null = null;
+	let replayListener: (() => void) | null = null;
 	let replayStarted = false;
 	function clearReplayTimer() {
 		if (replayTimer) clearTimeout(replayTimer);
 		replayTimer = null;
+		if (replayListener) window.removeEventListener('popstate', replayListener);
+		replayListener = null;
 	}
 	function leaveNow(target: LeaveTarget) {
 		leaveConfirmed = true;
@@ -177,15 +181,31 @@
 		// Replay the step only after it, so that `delta` counts from this page.
 		replayStarted = false;
 		clearReplayTimer();
-		const replay = () => window.history.go(step.delta);
+		const replay = () => {
+			replayListener = null;
+			window.history.go(step.delta);
+		};
 		if (location.pathname === page.url.pathname) replay();
-		else window.addEventListener('popstate', replay, { once: true });
+		else {
+			replayListener = replay;
+			window.addEventListener('popstate', replay, { once: true });
+		}
 		// Fall back (D4): if no navigation starts, go to the URL and replace the
 		// current entry. The history then holds no extra forward entry either.
+		// Known limit: if SvelteKit's own undo never arrived, the replaced entry
+		// keeps this page's history index, and a later Forward to it can do
+		// nothing.
 		replayTimer = setTimeout(() => {
 			replayTimer = null;
-			window.removeEventListener('popstate', replay);
-			if (!replayStarted) void goto(target.url, { replaceState: true });
+			if (replayListener) window.removeEventListener('popstate', replayListener);
+			replayListener = null;
+			if (replayStarted) return;
+			const here = page.url.pathname;
+			void goto(target.url, { replaceState: true }).finally(() => {
+				// If that goto was aborted and the page did not change, open the
+				// guard again, so that the next leave is decided by the rule.
+				if (page.url.pathname === here) leaveConfirmed = false;
+			});
 		}, HISTORY_REPLAY_TIMEOUT_MS);
 	}
 	beforeNavigate((nav) => {
@@ -193,12 +213,17 @@
 		autosave.flush();
 		if (leaveConfirmed) {
 			replayStarted = true;
+			if (replayListener) window.removeEventListener('popstate', replayListener);
+			replayListener = null;
 			return;
 		}
 		if (willUnload || !to) return;
 		if (to.url.pathname === page.url.pathname) return;
 		const action = leaveAction(autosave.status);
-		if (action === 'go') return;
+		if (action === 'go') {
+			pendingTarget = null;
+			return;
+		}
 		cancel();
 		const target: LeaveTarget = {
 			url: to.url,
@@ -206,6 +231,9 @@
 			delta: nav.type === 'popstate' ? nav.delta : undefined
 		};
 		if (action === 'ask') {
+			// A newer target replaces a waiting one, so the wait result cannot
+			// override this answer.
+			pendingTarget = null;
 			leaveTo = target;
 			leaveOpen = true;
 			return;
