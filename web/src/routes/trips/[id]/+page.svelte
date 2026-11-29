@@ -19,6 +19,12 @@
 	import { isOnline } from '$lib/online.svelte';
 	import { offlineBarVisible, stackPinned } from '$lib/trip/stackState';
 	import { chipKey, createReconnectRetry } from '$lib/trip/saveGuards';
+	import {
+		HISTORY_REPLAY_TIMEOUT_MS,
+		leaveAction,
+		leaveStep,
+		type LeaveTarget
+	} from '$lib/trip/leaveDecision';
 	let { data } = $props();
 
 	let showShare = $state(false);
@@ -138,47 +144,125 @@
 		autosave.dispose();
 	});
 
-	// Don't leave a debounced edit unsaved on the way out. If the edit is still
-	// unsaved after that (the save failed, or the draft is invalid), ask first:
-	// `flush()` has nothing to send in those states, so the edit would be lost
-	// with no sign. Leaving the site is covered by `beforeunload` below.
+	// Don't leave a debounced edit unsaved on the way out. One rule decides every
+	// in-app leave: `leaveAction` (leaveDecision.ts). A pending or running save
+	// is waited for. If the draft still holds edits that the server does not
+	// have (the save failed, the draft is invalid, or a conflict halted saving,
+	// owner decision D1), ask first: `flush()` has nothing to send in those
+	// states, so the edit would be lost with no sign. Leaving the site is covered
+	// by `beforeunload` below. A cancelled Back or Forward press is replayed with
+	// `window.history.go`, so no new entry is pushed (D4). Note: `history` in
+	// this file is the undo store, so always write `window.history`.
 	let leaveOpen = $state(false);
-	let leaveTo: URL | null = null;
+	let leaveTo: LeaveTarget | null = null;
 	let leaveConfirmed = false;
 	let leaveWaiting = false;
-	beforeNavigate(({ cancel, willUnload, to }) => {
-		autosave.flush();
-		if (leaveConfirmed || willUnload || !to) return;
-		if (to.url.pathname === page.url.pathname) return;
-		const status = autosave.status;
-		if (status === 'error' || status === 'invalid') {
-			cancel();
-			leaveTo = to.url;
-			leaveOpen = true;
-		} else if (status === 'pending' || status === 'saving') {
-			// The save that `flush()` just started has not finished. Leaving now
-			// would drop the edit if that save fails. Wait for the result (a hung
-			// request ends as `error` after the time limit), then go on or ask.
-			cancel();
-			if (leaveWaiting) return;
-			leaveWaiting = true;
-			const target = to.url;
-			void autosave.settled().then((result) => {
-				leaveWaiting = false;
-				if (result === 'saved' || result === 'clean') {
-					leaveConfirmed = true;
-					void goto(target);
-				} else {
-					leaveTo = target;
-					leaveOpen = true;
-				}
-			});
-		}
-	});
-	afterNavigate(() => (leaveConfirmed = false));
-	function confirmLeave() {
+	// The latest navigation that the page cancelled during the wait. A second
+	// tap during the wait replaces the first, so the last target wins.
+	let pendingTarget: LeaveTarget | null = null;
+	let replayTimer: ReturnType<typeof setTimeout> | null = null;
+	let replayListener: (() => void) | null = null;
+	let replayStarted = false;
+	function clearReplayTimer() {
+		if (replayTimer) clearTimeout(replayTimer);
+		replayTimer = null;
+		if (replayListener) window.removeEventListener('popstate', replayListener);
+		replayListener = null;
+	}
+	function leaveNow(target: LeaveTarget) {
 		leaveConfirmed = true;
-		if (leaveTo) void goto(leaveTo);
+		const step = leaveStep(target);
+		if (step.kind === 'goto') {
+			void goto(target.url);
+			return;
+		}
+		// SvelteKit undid the cancelled step with its own `history.go(-delta)`.
+		// Until that popstate arrives, the address bar still shows the target.
+		// Replay the step only after it, so that `delta` counts from this page.
+		replayStarted = false;
+		clearReplayTimer();
+		const replay = () => {
+			replayListener = null;
+			window.history.go(step.delta);
+		};
+		if (location.pathname === page.url.pathname) replay();
+		else {
+			replayListener = replay;
+			window.addEventListener('popstate', replay, { once: true });
+		}
+		// Fall back (D4): if no navigation starts, go to the URL and replace the
+		// current entry. The history then holds no extra forward entry either.
+		// Known limit: if SvelteKit's own undo never arrived, the replaced entry
+		// keeps this page's history index, and a later Forward to it can do
+		// nothing.
+		replayTimer = setTimeout(() => {
+			replayTimer = null;
+			if (replayListener) window.removeEventListener('popstate', replayListener);
+			replayListener = null;
+			if (replayStarted) return;
+			const here = page.url.pathname;
+			void goto(target.url, { replaceState: true }).finally(() => {
+				// If that goto was aborted and the page did not change, open the
+				// guard again, so that the next leave is decided by the rule.
+				if (page.url.pathname === here) leaveConfirmed = false;
+			});
+		}, HISTORY_REPLAY_TIMEOUT_MS);
+	}
+	beforeNavigate((nav) => {
+		const { cancel, willUnload, to } = nav;
+		autosave.flush();
+		if (leaveConfirmed) {
+			replayStarted = true;
+			if (replayListener) window.removeEventListener('popstate', replayListener);
+			replayListener = null;
+			return;
+		}
+		if (willUnload || !to) return;
+		if (to.url.pathname === page.url.pathname) return;
+		const action = leaveAction(autosave.status);
+		if (action === 'go') {
+			pendingTarget = null;
+			return;
+		}
+		cancel();
+		const target: LeaveTarget = {
+			url: to.url,
+			type: nav.type,
+			delta: nav.type === 'popstate' ? nav.delta : undefined
+		};
+		if (action === 'ask') {
+			// A newer target replaces a waiting one, so the wait result cannot
+			// override this answer.
+			pendingTarget = null;
+			leaveTo = target;
+			leaveOpen = true;
+			return;
+		}
+		// `wait`: the save that `flush()` just started has not finished. Leaving
+		// now would drop the edit if that save fails. Wait for the result (a hung
+		// request ends as `error` after the time limit), then go on or ask.
+		pendingTarget = target;
+		if (leaveWaiting) return;
+		leaveWaiting = true;
+		void autosave.settled().then((result) => {
+			leaveWaiting = false;
+			const latest = pendingTarget;
+			pendingTarget = null;
+			if (!latest) return;
+			if (leaveAction(result) === 'go') leaveNow(latest);
+			else {
+				leaveTo = latest;
+				leaveOpen = true;
+			}
+		});
+	});
+	afterNavigate(() => {
+		leaveConfirmed = false;
+		clearReplayTimer();
+	});
+	onDestroy(clearReplayTimer);
+	function confirmLeave() {
+		if (leaveTo) leaveNow(leaveTo);
 	}
 	$effect(() => {
 		if (!autosave.busy) return;
