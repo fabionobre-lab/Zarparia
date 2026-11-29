@@ -4,6 +4,8 @@
 // Those parts are covered by the live check, not by this file.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+	GET_TIMEOUT_MS,
+	PUT_TIMEOUT_MS,
 	chipKey,
 	clearUnsaved,
 	createReconnectRetry,
@@ -50,7 +52,13 @@ describe('retryDelays', () => {
 	it('is short and ends (no unbounded retry)', () => {
 		expect(retryDelays.length).toBeLessThanOrEqual(3);
 		expect(retryDelays[0]).toBe(0);
-		expect(Math.max(...retryDelays)).toBeLessThanOrEqual(15000);
+		expect(Math.max(...retryDelays)).toBeLessThanOrEqual(PUT_TIMEOUT_MS + GET_TIMEOUT_MS + 5000);
+	});
+
+	it('waits for a whole save (PUT limit plus GET limit) before the last retry', () => {
+		const last = retryDelays[retryDelays.length - 1];
+		expect(last).toBeGreaterThanOrEqual(PUT_TIMEOUT_MS + GET_TIMEOUT_MS);
+		expect(last).toBe(PUT_TIMEOUT_MS + GET_TIMEOUT_MS + 5000);
 	});
 });
 
