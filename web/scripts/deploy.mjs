@@ -10,6 +10,9 @@
 //   npm run deploy:check            (the same as: npm run deploy -- --dry)
 //       Every guard, check, build, test and the D1 migration check. It stops
 //       before wrangler deploy and uploads nothing.
+// From the repo root, the wrapper `npm run deploy -- <flags>` passes the
+// same flags on (root package.json ends each call with --).
+//
 //   npm run deploy -- --dry --rehearse
 //       As --dry, but HEAD is not compared with origin/main. For a test of
 //       this script on a branch. --rehearse is legal only with --dry.
@@ -95,15 +98,53 @@ export function commitRefusal({ head, origin, headIsAncestor }) {
 	return `HEAD ${h.slice(0, 12)} is not origin/${DEFAULT_BRANCH} ${o.slice(0, 12)}. Only the commit at the tip of origin/${DEFAULT_BRANCH} deploys to production.`;
 }
 
-export function whoamiRefusal(output, accountId = ACCOUNT_ID) {
-	const text = String(output ?? '');
-	// A signed-in whoami can also print "run `wrangler login`" in a scope
-	// warning, so only these two phrases mean "not signed in".
-	if (/not authenticated|not logged in/i.test(text)) {
+/** The JSON object in the stdout of `wrangler whoami --json`, or null. */
+export function parseWhoami(stdout) {
+	const s = String(stdout ?? '');
+	const a = s.indexOf('{');
+	const b = s.lastIndexOf('}');
+	if (a < 0 || b < a) return null;
+	try {
+		return JSON.parse(s.slice(a, b + 1));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The sign-in must be the OAuth sign-in of this PC, to the Zarparia account.
+ * Wrangler also reads web/.env and web/.env.local, so a token there shows
+ * here as another authType, even when the shell holds none.
+ */
+export function whoamiRefusal(who, accountId = ACCOUNT_ID) {
+	if (!who || typeof who !== 'object') return 'The read of the wrangler sign-in failed (`wrangler whoami --json`). Do not deploy until it works.';
+	if (who.loggedIn !== true) {
 		return 'Wrangler is not signed in. ACTION for Fabio: run `npx wrangler login` in web/, then run the deploy again.';
 	}
-	if (text.toLowerCase().includes(String(accountId).toLowerCase())) return null;
+	if (who.authType !== 'OAuth Token') {
+		return `Wrangler uses "${who.authType}", not the OAuth sign-in of this PC. D-DEPLOY 1: a deploy uses no token. Remove the token from the shell and from web/.env*, then run again.`;
+	}
+	const ids = Array.isArray(who.accounts) ? who.accounts.map((x) => String(x?.id ?? '').toLowerCase()) : [];
+	if (ids.includes(String(accountId).toLowerCase())) return null;
 	return `Wrangler is signed in, but not to the Zarparia account ${accountId}. ACTION for Fabio: run \`npx wrangler login\` with the right account.`;
+}
+
+/** A token name with a value in a dotenv file that wrangler reads (web/.env, web/.env.local). */
+export function envFileRefusal(files) {
+	const hits = [];
+	for (const { name, text } of files) {
+		for (const line of String(text ?? '').split(/\r?\n/)) {
+			const m = /^\s*(?:export\s+)?([A-Z_]+)\s*=\s*(.*)$/.exec(line);
+			if (m && TOKEN_NAMES.includes(m[1]) && m[2].trim().replace(/^["']|["']$/g, '') !== '') hits.push(`${m[1]} in web/${name}`);
+		}
+	}
+	if (hits.length === 0) return null;
+	return `${hits.join(' and ')}: wrangler reads this file, so the deploy uses a token. D-DEPLOY 1: remove the line and run again.`;
+}
+
+/** Hides e-mail addresses in wrangler output that this script prints. */
+export function redact(text) {
+	return String(text ?? '').replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, '<e-mail>');
 }
 
 /** The installed packages must be the ones of package-lock.json. */
@@ -194,16 +235,32 @@ function git(args) {
 }
 
 /** The pinned wrangler of web/, never a downloaded one. */
-function wrangler(args, { inherit = false } = {}) {
+function wrangler(args) {
 	if (!existsSync(WRANGLER)) refuse(`The pinned wrangler is not installed (${relative(WEB, WRANGLER)}). Run npm ci in web/ first.`);
 	const r = spawnSync(process.execPath, [WRANGLER, ...args], {
 		cwd: WEB,
 		env: childEnv(),
 		encoding: 'utf8',
-		stdio: inherit ? 'inherit' : ['ignore', 'pipe', 'pipe']
+		stdio: ['ignore', 'pipe', 'pipe']
 	});
 	if (r.error) refuse(`Cannot start wrangler (${r.error.message}).`);
 	return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}`, stdout: r.stdout ?? '' };
+}
+
+/** All untracked files, also when the git config hides them. */
+function gitStatus() {
+	const r = git(['status', '--porcelain', '--untracked-files=all']);
+	if (r.status !== 0) refuse(`git status failed: ${r.out}`);
+	return r.stdout;
+}
+
+function checkCommit(head) {
+	const f = git(['fetch', 'origin', DEFAULT_BRANCH, '--quiet']);
+	if (f.status !== 0) refuse(`git fetch origin ${DEFAULT_BRANCH} failed: ${f.out}`);
+	const origin = git(['rev-parse', `origin/${DEFAULT_BRANCH}`]).stdout;
+	const headIsAncestor = git(['merge-base', '--is-ancestor', head, origin]).status === 0;
+	const cr = commitRefusal({ head, origin, headIsAncestor });
+	if (cr) refuse(cr);
 }
 
 function readJson(path) {
@@ -233,7 +290,7 @@ function guards(opts) {
 	const top = git(['rev-parse', '--show-toplevel']);
 	if (top.status !== 0) refuse('This folder is not a git checkout.');
 	const repo = top.stdout;
-	const tr = treeRefusal(git(['status', '--porcelain']).stdout);
+	const tr = treeRefusal(gitStatus());
 	if (tr) refuse(tr);
 	say('The folder is the Zarparia web app, and the tree is clean.');
 
@@ -244,29 +301,29 @@ function guards(opts) {
 	say(`Node ${process.versions.node} is the major version of CI.`);
 	const ter = tokenEnvRefusal(process.env);
 	if (ter) refuse(ter);
-	say('No Cloudflare token is set in this shell.');
+	const envFiles = ['.env', '.env.local']
+		.filter((n) => existsSync(join(WEB, n)))
+		.map((n) => ({ name: n, text: readFileSync(join(WEB, n), 'utf8') }));
+	const efr = envFileRefusal(envFiles);
+	if (efr) refuse(efr);
+	say('No Cloudflare token is set in this shell or in web/.env*.');
 
 	step('Commit');
 	const head = git(['rev-parse', 'HEAD']).stdout;
 	if (opts.rehearse) {
 		say(`HEAD is ${head}. Rehearsal: origin/${DEFAULT_BRANCH} is not compared. This run allows no deploy.`);
 	} else {
-		const f = git(['fetch', 'origin', DEFAULT_BRANCH, '--quiet']);
-		if (f.status !== 0) refuse(`git fetch origin ${DEFAULT_BRANCH} failed: ${f.out}`);
-		const origin = git(['rev-parse', `origin/${DEFAULT_BRANCH}`]).stdout;
-		const headIsAncestor = git(['merge-base', '--is-ancestor', head, origin]).status === 0;
-		const cr = commitRefusal({ head, origin, headIsAncestor });
-		if (cr) refuse(cr);
+		checkCommit(head);
 		say(`HEAD is ${head}, and it equals origin/${DEFAULT_BRANCH}.`);
 	}
 
 	step('Wrangler sign-in and installed packages');
 	const account = opts.testAccount ?? ACCOUNT_ID;
-	const who = wrangler(['whoami']).out;
-	const wr = whoamiRefusal(who, account);
+	const whoRun = wrangler(['whoami', '--json']);
+	const wr = whoamiRefusal(parseWhoami(whoRun.stdout), account);
 	if (wr) refuse(wr);
-	say(`Wrangler is signed in to account ${account}.`);
-	if (/missing some expected Oauth scopes/i.test(who)) {
+	say(`Wrangler uses the OAuth sign-in, with access to account ${account}.`);
+	if (/missing some expected Oauth scopes/i.test(whoRun.out)) {
 		say('WARNING: wrangler says that the sign-in misses some OAuth scopes. If a later step fails on a permission, ACTION for Fabio: npx wrangler login.');
 	}
 	const ir = installRefusal(readJson(join(WEB, 'package-lock.json')), readJson(join(WEB, 'node_modules', '.package-lock.json')));
@@ -283,7 +340,7 @@ function checksAndBuild() {
 	run('npm run build');
 	step('Unit tests (npm test)');
 	run('npm test');
-	const after = treeRefusal(git(['status', '--porcelain']).stdout);
+	const after = treeRefusal(gitStatus());
 	if (after) refuse(`The check, the build or the tests changed the tree. ${after}`);
 	say('The tree is still clean.');
 
@@ -310,7 +367,8 @@ async function smoke(previous) {
 		await new Promise((res) => setTimeout(res, 5000));
 	}
 	const now = readVersion();
-	if (!problem && previous && now === previous) {
+	if (!problem && !now) problem = 'The read of the current version after the upload failed, so the upload is not proven.';
+	if (!problem && now === previous) {
 		problem = `The current version is still ${previous}. The upload did not change production.`;
 	}
 	if (problem) {
@@ -319,7 +377,7 @@ async function smoke(previous) {
 		process.exitCode = 1;
 		return;
 	}
-	say(`/api/health answers "ok": true. The current version is ${now ?? 'unknown'}.`);
+	say(`/api/health answers "ok": true. The current version is ${now}.`);
 	say('\nDEPLOY PASSED.');
 }
 
@@ -327,20 +385,38 @@ async function main() {
 	const parsed = parseArgs(process.argv.slice(2));
 	if (!parsed.ok) refuse(parsed.reason);
 	const { opts } = parsed;
+	// npm reads a bare --dry as its own --dry-run flag and does not pass it
+	// on (for example `npm --prefix web run deploy --dry`). Then npm sets
+	// npm_config_dry_run, and this run stays a dry run.
+	if (!opts.dry && /^(true|1)$/i.test(process.env.npm_config_dry_run ?? '')) {
+		opts.dry = true;
+		say('npm got --dry-run (or --dry) as its own flag. This run is a dry run.');
+	}
 	const { head } = guards(opts);
 	checksAndBuild();
 
 	step('Current production version (the roll-back target)');
 	const previous = readVersion();
-	say(previous ? `Current version of the Worker: ${previous}` : 'WARNING: the read of the current version failed. Find it with: cd web && npx wrangler deployments status');
+	if (previous) say(`Current version of the Worker: ${previous}`);
+	else if (opts.dry) say('WARNING: the read of the current version failed. A real deploy refuses at this step.');
+	else refuse('The read of the current version failed, so no roll-back target is known. Find the fault, then run again.');
 
 	if (opts.dry) {
 		say(`\nDRY RUN PASSED for ${head}${opts.rehearse ? ' (rehearsal)' : ''}. The script stops before wrangler deploy. Nothing is uploaded.`);
 		return;
 	}
 
+	step('The tree and the commit just before the upload');
+	const late = treeRefusal(gitStatus());
+	if (late) refuse(`The tree changed during the run. ${late}`);
+	if (git(['rev-parse', 'HEAD']).stdout !== head) refuse(`HEAD changed during the run (it was ${head}).`);
+	checkCommit(head);
+	say(`HEAD is still ${head}, it equals origin/${DEFAULT_BRANCH}, and the tree is clean.`);
+
 	step(`wrangler deploy of ${head}`);
-	const d = wrangler(['deploy'], { inherit: true });
+	// The output is captured and printed with e-mail addresses hidden.
+	const d = wrangler(['deploy']);
+	console.log(redact(d.out));
 	if (d.status !== 0) refuse(`wrangler deploy failed with exit code ${d.status}.`);
 	await smoke(previous);
 	if (!process.exitCode) say(`Record for the log: commit ${head}, previous version ${previous ?? 'unknown'}.`);
