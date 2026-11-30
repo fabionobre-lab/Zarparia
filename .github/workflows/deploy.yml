@@ -1,7 +1,17 @@
-name: Deploy Zarparia
+name: Verify Zarparia
+
+# This workflow checks every push. It deploys nothing and reads no Cloudflare
+# token. Owner decision D-DEPLOY 1 (2026-11-13): no Cloudflare token stays in
+# any GitHub repository, and every Cloudflare deploy runs from Fabio's PC with
+# his own Cloudflare sign-in (CLAUDE.md, "House rules"; web/CLAUDE.md, "Deploy").
+# The file keeps its old name so that links to it stay valid.
+
 on:
   push:
     branches: ["**"]
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -25,30 +35,3 @@ jobs:
         run: npm run build
       - name: Unit tests
         run: npm test
-
-  # The app is a Cloudflare Worker (not Pages), so there are no branch preview
-  # deploys: every branch gets verified, only main deploys.
-  deploy:
-    if: github.ref_name == 'main'
-    needs: verify
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - name: Build and deploy Worker
-        run: npm run deploy
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: fa4533d7349b982451702efa056eee47
-      - name: Smoke check production
-        run: |
-          sleep 15
-          curl -fsS https://trips.fabionobre-ai.workers.dev/api/health | grep -q '"ok":true'
