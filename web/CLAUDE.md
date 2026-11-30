@@ -22,6 +22,11 @@ nothing: `.github/workflows/deploy.yml` ("Verify Zarparia") runs svelte-check,
 the build and vitest on every branch. A deploy needs Fabio's go-ahead in the
 session. Deploy with `cd web && npm run deploy` as a single command. Never run
 a bare `npx wrangler deploy` from the repo root. The root CLAUDE.md tells why.
+`npm run deploy` runs `scripts/deploy.mjs`. It refuses a dirty tree, HEAD other
+than `origin/main`, the wrong Node, a Cloudflare token and a sign-in to another
+account. Then it runs check, build, test and the remote D1 migration check,
+`wrangler deploy` and a smoke check of `/api/health`. `npm run deploy:check`
+runs the same steps but stops before `wrangler deploy`.
 
 ## Architecture map
 
