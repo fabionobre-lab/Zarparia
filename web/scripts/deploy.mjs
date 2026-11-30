@@ -97,7 +97,9 @@ export function commitRefusal({ head, origin, headIsAncestor }) {
 
 export function whoamiRefusal(output, accountId = ACCOUNT_ID) {
 	const text = String(output ?? '');
-	if (/not authenticated|not logged in|wrangler login/i.test(text)) {
+	// A signed-in whoami can also print "run `wrangler login`" in a scope
+	// warning, so only these two phrases mean "not signed in".
+	if (/not authenticated|not logged in/i.test(text)) {
 		return 'Wrangler is not signed in. ACTION for Fabio: run `npx wrangler login` in web/, then run the deploy again.';
 	}
 	if (text.toLowerCase().includes(String(accountId).toLowerCase())) return null;
@@ -260,9 +262,13 @@ function guards(opts) {
 
 	step('Wrangler sign-in and installed packages');
 	const account = opts.testAccount ?? ACCOUNT_ID;
-	const wr = whoamiRefusal(wrangler(['whoami']).out, account);
+	const who = wrangler(['whoami']).out;
+	const wr = whoamiRefusal(who, account);
 	if (wr) refuse(wr);
 	say(`Wrangler is signed in to account ${account}.`);
+	if (/missing some expected Oauth scopes/i.test(who)) {
+		say('WARNING: wrangler says that the sign-in misses some OAuth scopes. If a later step fails on a permission, ACTION for Fabio: npx wrangler login.');
+	}
 	const ir = installRefusal(readJson(join(WEB, 'package-lock.json')), readJson(join(WEB, 'node_modules', '.package-lock.json')));
 	if (ir) refuse(ir);
 	say('The installed packages match web/package-lock.json.');
