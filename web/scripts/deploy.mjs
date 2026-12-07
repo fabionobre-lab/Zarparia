@@ -21,7 +21,9 @@
 //       refusal. Legal only with --dry.
 //
 // If npm takes a flag of this script as its own flag, the run is a dry run
-// (lost --dry) or refuses (lost --rehearse or --test-account).
+// (lost --dry) or refuses (lost --rehearse or --test-account). A mistyped
+// flag before `--`, which npm turns into an npm_config_ name that npm does
+// not know (for example --dryrun), also refuses.
 //
 // The order of the guards: folder, working tree (also hidden edits), Node,
 // token or redirect in the shell, token in web/.env*, HEAD equals origin/main,
@@ -114,6 +116,38 @@ export function npmLostFlags(env) {
 		return { dry: true, refusal: `npm took a flag of this script as its own flag (${lost.join(', ')}). Put the flags after --, for example: npm run deploy -- --dry --rehearse` };
 	}
 	return { dry: isSet(env?.npm_config_dry_run) || isSet(env?.npm_config_dry), refusal: null };
+}
+
+/** npm sets these by itself, and `npm config ls -l` does not list them. */
+const NPM_INTERNAL_NAMES = new Set(['global_prefix', 'local_prefix', 'npm_version', 'node_gyp']);
+/** The flags of this script. npmLostFlags handles them when npm eats them. */
+const SCRIPT_FLAG_NAMES = new Set(['dry', 'dry_run', 'rehearse', 'test_account']);
+
+/**
+ * A mistyped flag before `--` (for example `npm run deploy --dryrun`) becomes
+ * npm_config_<name>, and the script gets no flag. So every npm_config_ name
+ * (lowercase, without the prefix) that npm does not know is such a flag.
+ * `knownKeys` is the key list of `npm config ls -l --json`. Gives [] when no
+ * name needs a check, and null when a check is necessary but the list is missing.
+ */
+export function unknownNpmNames(env, knownKeys) {
+	const names = Object.keys(env ?? {})
+		.filter((k) => /^npm_config_/i.test(k))
+		.map((k) => k.slice('npm_config_'.length).toLowerCase())
+		.filter((n) => !SCRIPT_FLAG_NAMES.has(n) && !NPM_INTERNAL_NAMES.has(n));
+	if (names.length === 0) return [];
+	if (!knownKeys) return null;
+	const known = new Set([...knownKeys].map((k) => String(k).replace(/-/g, '_').toLowerCase()));
+	return names.filter((n) => !known.has(n));
+}
+
+export function unknownNpmRefusal(unknown) {
+	if (unknown === null) {
+		return 'The list of npm settings (`npm config ls -l --json`) cannot be read, so a mistyped flag cannot be found. Run `npm config ls -l --json` to see why, then run again.';
+	}
+	if (unknown.length === 0) return null;
+	const flags = unknown.map((n) => `--${n.replace(/_/g, '-')}`).join(' and ');
+	return `npm took ${flags} as its own setting, so this script did not get it. Is it a mistyped flag? Put the flags of this script after --, for example: npm run deploy -- --dry`;
 }
 
 /** Tracked files with assume-unchanged (lowercase tag) or skip-worktree (S) hide local edits. */
@@ -452,15 +486,44 @@ async function smoke(previous) {
 	say('\nDEPLOY PASSED.');
 }
 
+/**
+ * The setting names that npm knows, from `npm config ls -l --json` in web/,
+ * with no npm_ value in its shell (else an eaten flag lists itself). Runs only
+ * when an npm_config_ name needs a check. Null when the list cannot be read.
+ */
+function npmKnownKeys() {
+	if (Array.isArray(unknownNpmNames(process.env, null))) return null;
+	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_/i.test(k)));
+	const r = spawnSync('npm config ls -l --json', { cwd: WEB, shell: true, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+	if (r.status !== 0) return null;
+	try {
+		return Object.keys(JSON.parse(r.stdout));
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The one place that decides if this run uploads. If an upload must need an
+ * explicit word later (open question to Fabio), add that flag to parseArgs
+ * and require it here.
+ */
+export function uploadAllowed(opts) {
+	return !opts.dry;
+}
+
 async function main() {
+	// First what npm did with flags before `--`. npm reads a bare --dry as its
+	// own --dry-run flag and does not pass it on (for example
+	// `npm --prefix web run deploy --dry`): this run stays a dry run. Any other
+	// eaten or mistyped flag refuses.
+	const lost = npmLostFlags(process.env);
+	if (lost.refusal) refuse(lost.refusal);
+	const ur = unknownNpmRefusal(unknownNpmNames(process.env, npmKnownKeys()));
+	if (ur) refuse(ur);
 	const parsed = parseArgs(process.argv.slice(2));
 	if (!parsed.ok) refuse(parsed.reason);
 	const { opts } = parsed;
-	// npm reads a bare --dry as its own --dry-run flag and does not pass it
-	// on (for example `npm --prefix web run deploy --dry`). Then npm sets
-	// npm_config_dry_run, and this run stays a dry run.
-	const lost = npmLostFlags(process.env);
-	if (lost.refusal) refuse(lost.refusal);
 	if (!opts.dry && lost.dry) {
 		opts.dry = true;
 		say('npm got --dry (or --dry-run) as its own flag. This run is a dry run.');
@@ -474,7 +537,7 @@ async function main() {
 	else if (opts.dry) say('WARNING: the read of the current version failed. A real deploy refuses at this step.');
 	else refuse('The read of the current version failed, so no roll-back target is known. Find the fault, then run again.');
 
-	if (opts.dry) {
+	if (!uploadAllowed(opts)) {
 		say(`\nDRY RUN PASSED for ${head}${opts.rehearse ? ' (rehearsal)' : ''}. The script stops before wrangler deploy. Nothing is uploaded.`);
 		return;
 	}
