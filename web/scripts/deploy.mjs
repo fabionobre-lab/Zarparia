@@ -94,7 +94,7 @@ export function tokenEnvRefusal(env) {
 }
 
 /** Shell values that send wrangler to another Worker environment or API host. */
-export const REDIRECT_NAMES = ['CLOUDFLARE_ENV', 'CLOUDFLARE_API_BASE_URL'];
+export const REDIRECT_NAMES = ['CLOUDFLARE_ENV', 'CLOUDFLARE_API_BASE_URL', 'CF_API_BASE_URL'];
 export function redirectEnvRefusal(env) {
 	const names = REDIRECT_NAMES.filter((n) => env?.[n]);
 	if (names.length === 0) return null;
@@ -175,17 +175,24 @@ export function whoamiRefusal(who, accountId = ACCOUNT_ID) {
 	return `Wrangler is signed in, but not to the Zarparia account ${accountId}. ACTION for Fabio: run \`npx wrangler login\` with the right account.`;
 }
 
-/** A token name with a value in a dotenv file that wrangler reads (web/.env, web/.env.local). */
+/** A token or redirect name with a value in a dotenv file that wrangler reads (web/.env, web/.env.local). */
 export function envFileRefusal(files) {
+	// Wrangler reads these files, and on Windows it reads the keys without case.
+	const names = [...TOKEN_NAMES, ...REDIRECT_NAMES];
 	const hits = [];
 	for (const { name, text } of files) {
 		for (const line of String(text ?? '').split(/\r?\n/)) {
-			const m = /^\s*(?:export\s+)?([A-Z_]+)\s*=\s*(.*)$/.exec(line);
-			if (m && TOKEN_NAMES.includes(m[1]) && m[2].trim().replace(/^["']|["']$/g, '') !== '') hits.push(`${m[1]} in web/${name}`);
+			const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+			if (m && names.includes(m[1].toUpperCase()) && m[2].trim().replace(/^["']|["']$/g, '') !== '') hits.push(`${m[1]} in web/${name}`);
 		}
 	}
 	if (hits.length === 0) return null;
-	return `${hits.join(' and ')}: wrangler reads this file, so the deploy uses a token. D-DEPLOY 1: remove the line and run again.`;
+	return `${hits.join(' and ')}: wrangler reads this file. D-DEPLOY 1 allows no token and no other environment or API host there. Remove the line and run again.`;
+}
+
+/** The roll-back command, from the repo root. It runs in PowerShell 5.1 and in Git Bash. */
+export function rollbackCommand(versionId) {
+	return `node web/node_modules/wrangler/bin/wrangler.js rollback ${versionId} --config web/wrangler.jsonc`;
 }
 
 /** Hides e-mail addresses in wrangler output that this script prints. */
@@ -361,7 +368,8 @@ function guards(opts) {
 	const repo = top.stdout;
 	const tr = treeRefusal(gitStatus());
 	if (tr) refuse(tr);
-	const hr = hiddenEditsRefusal(git(['ls-files', '-v']).stdout);
+	// From the repo root: git ls-files lists only the current folder.
+	const hr = hiddenEditsRefusal(git(['-C', repo, 'ls-files', '-v']).stdout);
 	if (hr) refuse(hr);
 	say('The folder is the Zarparia web app, and the tree is clean.');
 
@@ -436,7 +444,7 @@ async function smoke(previous) {
 	}
 	if (problem) {
 		console.error(`\nSMOKE CHECK FAILED: ${problem}`);
-		if (previous) console.error(`Roll-back, only after Fabio's yes: cd web && npx wrangler rollback ${previous}`);
+		if (previous) console.error(`Roll-back, only after Fabio's yes, from the repo root: ${rollbackCommand(previous)}`);
 		process.exitCode = 1;
 		return;
 	}
@@ -488,7 +496,7 @@ async function main() {
 	const d = wrangler(['deploy', '--strict']);
 	console.log(redact(d.out));
 	if (d.status !== 0) {
-		refuse(`wrangler deploy failed with exit code ${d.status}. If it stopped on a conflict, read the output above and ask Fabio. If a part was uploaded, roll back only after Fabio's yes: cd web && npx wrangler rollback ${previous}`);
+		refuse(`wrangler deploy failed with exit code ${d.status}. If it stopped on a conflict, read the output above and ask Fabio. If a part was uploaded, roll back only after Fabio's yes, from the repo root: ${rollbackCommand(previous)}`);
 	}
 	await smoke(previous);
 	if (!process.exitCode) say(`Record for the log: commit ${head}, previous version ${previous ?? 'unknown'}.`);
