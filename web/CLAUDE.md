@@ -16,12 +16,12 @@ see the repo-root CLAUDE.md for the design contract and deploy house rule.
 
 ## Deploy
 
-Push to `main` deploys via GitHub Actions (`.github/workflows/deploy.yml`):
-every branch runs svelte-check + vitest; only `main` deploys the Worker, then
-smoke-checks `/api/health`. **Pushing to main IS deploying** — ask Fabio first.
-Manual fallback: `cd web && npm run deploy` as a single command (never bare
-`npx wrangler deploy` from the repo root — see root CLAUDE.md for the
-wizard-scaffold hazard).
+Every Cloudflare deploy runs from Fabio's PC with his wrangler sign-in. No
+Cloudflare token is in GitHub (D-DEPLOY 1, 2026-11-13). A push deploys
+nothing: `.github/workflows/deploy.yml` ("Verify Zarparia") runs svelte-check,
+the build and vitest on every branch. A deploy needs Fabio's go-ahead in the
+session. Deploy with `cd web && npm run deploy` as a single command. Never run
+a bare `npx wrangler deploy` from the repo root. The root CLAUDE.md tells why.
 
 ## Architecture map
 
