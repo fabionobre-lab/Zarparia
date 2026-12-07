@@ -20,8 +20,15 @@
 //       As --dry, but the sign-in must hold <id>. For a test of the account
 //       refusal. Legal only with --dry.
 //
-// The order of the guards: folder, working tree, Node, token in the shell,
-// HEAD equals origin/main, wrangler sign-in, installed packages.
+// If npm takes a flag of this script as its own flag, the run is a dry run
+// (lost --dry) or refuses (lost --rehearse or --test-account).
+//
+// The order of the guards: folder, working tree (also hidden edits), Node,
+// token or redirect in the shell, token in web/.env*, HEAD equals origin/main,
+// wrangler OAuth sign-in, installed packages. Just before the upload the
+// tree, the commit, the shell, the .env files and the sign-in are read again.
+// Every wrangler call gets --config wrangler.jsonc. The upload runs
+// `wrangler deploy --strict`, so a remote conflict stops it.
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -84,6 +91,45 @@ export function tokenEnvRefusal(env) {
 	const names = TOKEN_NAMES.filter((n) => env?.[n]);
 	if (names.length === 0) return null;
 	return `${names.join(' and ')} is set in this shell. D-DEPLOY 1: a deploy uses the wrangler sign-in of this PC, not a token. Remove the variable and run again.`;
+}
+
+/** Shell values that send wrangler to another Worker environment or API host. */
+export const REDIRECT_NAMES = ['CLOUDFLARE_ENV', 'CLOUDFLARE_API_BASE_URL'];
+export function redirectEnvRefusal(env) {
+	const names = REDIRECT_NAMES.filter((n) => env?.[n]);
+	if (names.length === 0) return null;
+	return `${names.join(' and ')} is set in this shell. It sends wrangler to another environment or API host. Remove the variable and run again.`;
+}
+
+const isSet = (v) => v !== undefined && v !== '' && !/^(false|0)$/i.test(String(v));
+
+/**
+ * npm can take a flag of this script as its own flag and not pass it on.
+ * Then npm sets npm_config_<name>. A lost --dry gives a dry run. A lost
+ * --rehearse or --test-account refuses, because its meaning is unclear.
+ */
+export function npmLostFlags(env) {
+	const lost = ['npm_config_rehearse', 'npm_config_test_account'].filter((n) => isSet(env?.[n]));
+	if (lost.length > 0) {
+		return { dry: true, refusal: `npm took a flag of this script as its own flag (${lost.join(', ')}). Put the flags after --, for example: npm run deploy -- --dry --rehearse` };
+	}
+	return { dry: isSet(env?.npm_config_dry_run) || isSet(env?.npm_config_dry), refusal: null };
+}
+
+/** Tracked files with assume-unchanged (lowercase tag) or skip-worktree (S) hide local edits. */
+export function hiddenEditsRefusal(lsFilesV) {
+	const hits = String(lsFilesV ?? '')
+		.split(/\r?\n/)
+		.filter((l) => /^([a-z]|S) /.test(l))
+		.map((l) => l.slice(2));
+	if (hits.length === 0) return null;
+	return `${hits.length} tracked file(s) have the assume-unchanged or skip-worktree bit, so git status can hide local edits: ${hits.slice(0, 5).join(', ')}. Clear the bit (git update-index --no-assume-unchanged --no-skip-worktree <file>) and run again.`;
+}
+
+/** Wrangler v1 stored an API token that whoami still calls "OAuth Token". */
+export function v1TokenRefusal(output) {
+	if (!/Wrangler v1's `config` command/.test(String(output ?? ''))) return null;
+	return 'The wrangler config holds a Wrangler v1 API token, not the OAuth sign-in. D-DEPLOY 1: a deploy uses no token. ACTION for Fabio: npx wrangler logout, then npx wrangler login.';
 }
 
 export function commitRefusal({ head, origin, headIsAncestor }) {
@@ -175,7 +221,7 @@ export function migrationRefusal(status, output) {
 	const names = [...new Set(text.match(/\b\d{4}_[\w.-]+\.sql\b/g) ?? [])];
 	return names.length > 0
 		? `${names.length} D1 migration(s) are not applied to the remote database ${D1_NAME}: ${names.join(', ')}. Apply them first, after Fabio's go-ahead: npm run db:migrate:remote`
-		: `The D1 migration list does not say "No migrations to apply". Read it, then run again:\n${text.trim()}`;
+		: `The D1 migration list does not say "No migrations to apply". Read it, then run again:\n${redact(text.trim())}`;
 }
 
 /** The version that takes 100 % of the traffic, from `wrangler deployments status --json`. */
@@ -210,7 +256,7 @@ const step = (line) => console.log(`\n== ${line}`);
 
 function childEnv() {
 	const env = { ...process.env, CLOUDFLARE_ACCOUNT_ID: ACCOUNT_ID };
-	for (const n of TOKEN_NAMES) delete env[n];
+	for (const n of [...TOKEN_NAMES, ...REDIRECT_NAMES]) delete env[n];
 	return env;
 }
 
@@ -237,7 +283,8 @@ function git(args) {
 /** The pinned wrangler of web/, never a downloaded one. */
 function wrangler(args) {
 	if (!existsSync(WRANGLER)) refuse(`The pinned wrangler is not installed (${relative(WEB, WRANGLER)}). Run npm ci in web/ first.`);
-	const r = spawnSync(process.execPath, [WRANGLER, ...args], {
+	// An explicit config: wrangler then reads no .wrangler/deploy/config.json redirect.
+	const r = spawnSync(process.execPath, [WRANGLER, ...args, '--config', join(WEB, 'wrangler.jsonc')], {
 		cwd: WEB,
 		env: childEnv(),
 		encoding: 'utf8',
@@ -256,7 +303,7 @@ function gitStatus() {
 
 function checkCommit(head) {
 	const f = git(['fetch', 'origin', DEFAULT_BRANCH, '--quiet']);
-	if (f.status !== 0) refuse(`git fetch origin ${DEFAULT_BRANCH} failed: ${f.out}`);
+	if (f.status !== 0) refuse(`git fetch origin ${DEFAULT_BRANCH} failed: ${redact(f.out)}`);
 	const origin = git(['rev-parse', `origin/${DEFAULT_BRANCH}`]).stdout;
 	const headIsAncestor = git(['merge-base', '--is-ancestor', head, origin]).status === 0;
 	const cr = commitRefusal({ head, origin, headIsAncestor });
@@ -281,6 +328,28 @@ function readVersion() {
 	}
 }
 
+function checkShellAndEnvFiles() {
+	const ter = tokenEnvRefusal(process.env);
+	if (ter) refuse(ter);
+	const rer = redirectEnvRefusal(process.env);
+	if (rer) refuse(rer);
+	const envFiles = ['.env', '.env.local']
+		.filter((n) => existsSync(join(WEB, n)))
+		.map((n) => ({ name: n, text: readFileSync(join(WEB, n), 'utf8') }));
+	const efr = envFileRefusal(envFiles);
+	if (efr) refuse(efr);
+}
+
+/** Returns the whoami output (for the scope warning) or refuses. */
+function checkSignIn(account) {
+	const whoRun = wrangler(['whoami', '--json']);
+	const vr = v1TokenRefusal(whoRun.out);
+	if (vr) refuse(vr);
+	const wr = whoamiRefusal(parseWhoami(whoRun.stdout), account);
+	if (wr) refuse(wr);
+	return whoRun.out;
+}
+
 function guards(opts) {
 	step('Folder and working tree');
 	const config = existsSync(join(WEB, 'wrangler.jsonc')) ? readFileSync(join(WEB, 'wrangler.jsonc'), 'utf8') : '';
@@ -292,6 +361,8 @@ function guards(opts) {
 	const repo = top.stdout;
 	const tr = treeRefusal(gitStatus());
 	if (tr) refuse(tr);
+	const hr = hiddenEditsRefusal(git(['ls-files', '-v']).stdout);
+	if (hr) refuse(hr);
 	say('The folder is the Zarparia web app, and the tree is clean.');
 
 	step('Node and the shell');
@@ -299,14 +370,8 @@ function guards(opts) {
 	const nr = nodeRefusal(process.versions.node, ciNodeMajor(existsSync(workflow) ? readFileSync(workflow, 'utf8') : ''));
 	if (nr) refuse(nr);
 	say(`Node ${process.versions.node} is the major version of CI.`);
-	const ter = tokenEnvRefusal(process.env);
-	if (ter) refuse(ter);
-	const envFiles = ['.env', '.env.local']
-		.filter((n) => existsSync(join(WEB, n)))
-		.map((n) => ({ name: n, text: readFileSync(join(WEB, n), 'utf8') }));
-	const efr = envFileRefusal(envFiles);
-	if (efr) refuse(efr);
-	say('No Cloudflare token is set in this shell or in web/.env*.');
+	checkShellAndEnvFiles();
+	say('No Cloudflare token or redirect is set in this shell, and no token is in web/.env*.');
 
 	step('Commit');
 	const head = git(['rev-parse', 'HEAD']).stdout;
@@ -319,11 +384,9 @@ function guards(opts) {
 
 	step('Wrangler sign-in and installed packages');
 	const account = opts.testAccount ?? ACCOUNT_ID;
-	const whoRun = wrangler(['whoami', '--json']);
-	const wr = whoamiRefusal(parseWhoami(whoRun.stdout), account);
-	if (wr) refuse(wr);
+	const whoOut = checkSignIn(account);
 	say(`Wrangler uses the OAuth sign-in, with access to account ${account}.`);
-	if (/missing some expected Oauth scopes/i.test(whoRun.out)) {
+	if (/missing some expected Oauth scopes/i.test(whoOut)) {
 		say('WARNING: wrangler says that the sign-in misses some OAuth scopes. If a later step fails on a permission, ACTION for Fabio: npx wrangler login.');
 	}
 	const ir = installRefusal(readJson(join(WEB, 'package-lock.json')), readJson(join(WEB, 'node_modules', '.package-lock.json')));
@@ -388,9 +451,11 @@ async function main() {
 	// npm reads a bare --dry as its own --dry-run flag and does not pass it
 	// on (for example `npm --prefix web run deploy --dry`). Then npm sets
 	// npm_config_dry_run, and this run stays a dry run.
-	if (!opts.dry && /^(true|1)$/i.test(process.env.npm_config_dry_run ?? '')) {
+	const lost = npmLostFlags(process.env);
+	if (lost.refusal) refuse(lost.refusal);
+	if (!opts.dry && lost.dry) {
 		opts.dry = true;
-		say('npm got --dry-run (or --dry) as its own flag. This run is a dry run.');
+		say('npm got --dry (or --dry-run) as its own flag. This run is a dry run.');
 	}
 	const { head } = guards(opts);
 	checksAndBuild();
@@ -411,13 +476,20 @@ async function main() {
 	if (late) refuse(`The tree changed during the run. ${late}`);
 	if (git(['rev-parse', 'HEAD']).stdout !== head) refuse(`HEAD changed during the run (it was ${head}).`);
 	checkCommit(head);
-	say(`HEAD is still ${head}, it equals origin/${DEFAULT_BRANCH}, and the tree is clean.`);
+	checkShellAndEnvFiles();
+	checkSignIn(ACCOUNT_ID);
+	say(`HEAD is still ${head}, it equals origin/${DEFAULT_BRANCH}, the tree is clean, and the sign-in is the OAuth sign-in.`);
 
 	step(`wrangler deploy of ${head}`);
 	// The output is captured and printed with e-mail addresses hidden.
-	const d = wrangler(['deploy']);
+	// stdin is not a TTY, so wrangler is non-interactive. Without --strict it
+	// answers "yes" to its own conflict prompts (dashboard config differs, a
+	// var replaces a secret). With --strict it stops the upload, exit code 1.
+	const d = wrangler(['deploy', '--strict']);
 	console.log(redact(d.out));
-	if (d.status !== 0) refuse(`wrangler deploy failed with exit code ${d.status}.`);
+	if (d.status !== 0) {
+		refuse(`wrangler deploy failed with exit code ${d.status}. If it stopped on a conflict, read the output above and ask Fabio. If a part was uploaded, roll back only after Fabio's yes: cd web && npx wrangler rollback ${previous}`);
+	}
 	await smoke(previous);
 	if (!process.exitCode) say(`Record for the log: commit ${head}, previous version ${previous ?? 'unknown'}.`);
 }
@@ -434,4 +506,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 			process.exitCode = 2;
 		}
 	}
+} else if (process.argv[1] && /deploy\.mjs$/i.test(process.argv[1])) {
+	console.error(`deploy.mjs did not start: the path of the script (${process.argv[1]}) does not match its module URL. Run it with: node scripts/deploy.mjs`);
+	process.exitCode = 1;
 }
