@@ -4,26 +4,34 @@
 // wrangler sign-in, after his go-ahead in the session. The pattern is the one
 // of Nobria (scripts/deploy-check.mjs there).
 //
-//   npm run deploy
+// Owner decision D1 of relay #36 (2026-12-08): only `npm run deploy:upload`
+// uploads to production.
+//
+//   npm run deploy:upload
 //       Every guard, then check, build, test, the D1 migration check,
-//       wrangler deploy and the smoke check of /api/health.
+//       wrangler deploy and the smoke check of /api/health. The script
+//       uploads only when it gets --upload AND npm_lifecycle_event is
+//       deploy:upload. --upload from any other place refuses at the start.
+//   npm run deploy                  (the same as: npm run deploy:check)
 //   npm run deploy:check            (the same as: npm run deploy -- --dry)
 //       Every guard, check, build, test and the D1 migration check. It stops
-//       before wrangler deploy and uploads nothing.
-// From the repo root, the wrapper `npm run deploy -- <flags>` passes the
+//       before wrangler deploy, uploads nothing and prints the upload command.
+// From the repo root, the wrapper `npm run <script> -- <flags>` passes the
 // same flags on (root package.json ends each call with --).
 //
 //   npm run deploy -- --dry --rehearse
-//       As --dry, but HEAD is not compared with origin/main. For a test of
-//       this script on a branch. --rehearse is legal only with --dry.
+//       A dry run, but HEAD is not compared with origin/main. For a test of
+//       this script on a branch.
 //   npm run deploy -- --dry --test-account <id>
-//       As --dry, but the sign-in must hold <id>. For a test of the account
-//       refusal. Legal only with --dry.
+//       A dry run, but the sign-in must hold <id>. For a test of the account
+//       refusal.
+// An upload run refuses when --dry, --rehearse or --test-account comes with
+// it, or when npm holds npm_config_dry_run or npm_config_dry.
 //
 // If npm takes a flag of this script as its own flag, the run is a dry run
-// (lost --dry) or refuses (lost --rehearse or --test-account). A mistyped
-// flag before `--`, which npm turns into an npm_config_ name that npm does
-// not know (for example --dryrun), also refuses.
+// (lost --dry) or refuses (lost --rehearse, --test-account or --upload). A
+// mistyped flag before `--`, which npm turns into an npm_config_ name that
+// npm does not know (for example --dryrun), also refuses.
 //
 // The order of the guards: folder, working tree (also hidden edits), Node,
 // token or redirect in the shell, token in web/.env*, HEAD equals origin/main,
@@ -49,10 +57,11 @@ const TOKEN_NAMES = ['CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN', 'CLOUDFLARE_API_KEY
 // Pure functions. Each gives null when the guard passes, else the reason.
 
 export function parseArgs(argv) {
-	const opts = { dry: false, rehearse: false, testAccount: null };
+	const opts = { dry: false, rehearse: false, testAccount: null, upload: false };
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === '--dry') opts.dry = true;
+		else if (a === '--upload') opts.upload = true;
 		else if (a === '--rehearse') opts.rehearse = true;
 		else if (a === '--test-account') {
 			const v = argv[++i];
@@ -60,9 +69,29 @@ export function parseArgs(argv) {
 			opts.testAccount = v;
 		} else return { ok: false, reason: `Unknown argument: ${a}` };
 	}
-	if (opts.rehearse && !opts.dry) return { ok: false, reason: '--rehearse is legal only with --dry.' };
-	if (opts.testAccount && !opts.dry) return { ok: false, reason: '--test-account is legal only with --dry.' };
 	return { ok: true, opts };
+}
+
+export const UPLOAD_SCRIPT = 'deploy:upload';
+
+/**
+ * The one decision of an upload. A run uploads only when it gets --upload
+ * AND npm started it as the script deploy:upload, with no other mode. Every
+ * other run is a dry run. `refusal` is set when --upload comes from another
+ * place or with another mode.
+ */
+export function runDecision(opts, env) {
+	const npmDry = isSet(env?.npm_config_dry_run) || isSet(env?.npm_config_dry);
+	if (!opts.upload) return { upload: false, refusal: null, npmDry };
+	if (env?.npm_lifecycle_event !== UPLOAD_SCRIPT) {
+		return { upload: false, refusal: `--upload works only through the npm script ${UPLOAD_SCRIPT}. For an upload, after Fabio's go-ahead, run: npm run ${UPLOAD_SCRIPT}`, npmDry };
+	}
+	const extra = [opts.dry && '--dry', opts.rehearse && '--rehearse', opts.testAccount && '--test-account'].filter(Boolean);
+	if (npmDry) extra.push("npm's dry-run setting (npm_config_dry_run or npm_config_dry)");
+	if (extra.length > 0) {
+		return { upload: false, refusal: `An upload run takes no other mode, but ${extra.join(' and ')} came with it. For an upload: npm run ${UPLOAD_SCRIPT}. For a dry run: npm run deploy:check`, npmDry };
+	}
+	return { upload: true, refusal: null, npmDry };
 }
 
 /** Untracked files under .claude/ do not count (session notes, worktrees). */
@@ -111,6 +140,9 @@ const isSet = (v) => v !== undefined && v !== '' && !/^(false|0)$/i.test(String(
  * --rehearse or --test-account refuses, because its meaning is unclear.
  */
 export function npmLostFlags(env) {
+	if (isSet(env?.npm_config_upload)) {
+		return { dry: true, refusal: 'npm took --upload as its own setting, so this script did not get it. For an upload, after Fabio\'s go-ahead, run: npm run deploy:upload' };
+	}
 	const lost = ['npm_config_rehearse', 'npm_config_test_account'].filter((n) => isSet(env?.[n]));
 	if (lost.length > 0) {
 		return { dry: true, refusal: `npm took a flag of this script as its own flag (${lost.join(', ')}). Put the flags after --, for example: npm run deploy -- --dry --rehearse` };
@@ -121,7 +153,7 @@ export function npmLostFlags(env) {
 /** npm sets these by itself, and `npm config ls -l` does not list them. */
 const NPM_INTERNAL_NAMES = new Set(['global_prefix', 'local_prefix', 'npm_version', 'node_gyp']);
 /** The flags of this script. npmLostFlags handles them when npm eats them. */
-const SCRIPT_FLAG_NAMES = new Set(['dry', 'dry_run', 'rehearse', 'test_account']);
+const SCRIPT_FLAG_NAMES = new Set(['dry', 'dry_run', 'rehearse', 'test_account', 'upload']);
 
 /**
  * A mistyped flag before `--` (for example `npm run deploy --dryrun`) becomes
@@ -143,7 +175,7 @@ export function unknownNpmNames(env, knownKeys) {
 
 export function unknownNpmRefusal(unknown) {
 	if (unknown === null) {
-		return 'The list of npm settings (`npm config ls -l --json`) cannot be read, so a mistyped flag cannot be found. Run `npm config ls -l --json` to see why, then run again.';
+		return 'The list of npm settings (`npm config ls -l --json --workspaces=false`) cannot be read, so a mistyped flag cannot be found. Run `npm config ls -l --json --workspaces=false` to see why, then run again.';
 	}
 	if (unknown.length === 0) return null;
 	const flags = unknown.map((n) => `--${n.replace(/_/g, '-')}`).join(' and ');
@@ -494,7 +526,7 @@ async function smoke(previous) {
 function npmKnownKeys() {
 	if (Array.isArray(unknownNpmNames(process.env, null))) return null;
 	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_/i.test(k)));
-	const r = spawnSync('npm config ls -l --json', { cwd: WEB, shell: true, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+	const r = spawnSync('npm config ls -l --json --workspaces=false', { cwd: WEB, shell: true, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 	if (r.status !== 0) return null;
 	try {
 		return Object.keys(JSON.parse(r.stdout));
@@ -503,20 +535,11 @@ function npmKnownKeys() {
 	}
 }
 
-/**
- * The one place that decides if this run uploads. If an upload must need an
- * explicit word later (open question to Fabio), add that flag to parseArgs
- * and require it here.
- */
-export function uploadAllowed(opts) {
-	return !opts.dry;
-}
-
 async function main() {
 	// First what npm did with flags before `--`. npm reads a bare --dry as its
 	// own --dry-run flag and does not pass it on (for example
-	// `npm --prefix web run deploy --dry`): this run stays a dry run. Any other
-	// eaten or mistyped flag refuses.
+	// `npm --prefix web run deploy --dry`). Any other eaten or mistyped flag
+	// refuses.
 	const lost = npmLostFlags(process.env);
 	if (lost.refusal) refuse(lost.refusal);
 	const ur = unknownNpmRefusal(unknownNpmNames(process.env, npmKnownKeys()));
@@ -524,21 +547,25 @@ async function main() {
 	const parsed = parseArgs(process.argv.slice(2));
 	if (!parsed.ok) refuse(parsed.reason);
 	const { opts } = parsed;
-	if (!opts.dry && lost.dry) {
-		opts.dry = true;
-		say('npm got --dry (or --dry-run) as its own flag. This run is a dry run.');
-	}
+	// Only runDecision() allows an upload. Every other run is a dry run.
+	const decision = runDecision(opts, process.env);
+	if (decision.refusal) refuse(decision.refusal);
+	const upload = decision.upload === true;
+	say(upload ? `UPLOAD RUN (npm run ${UPLOAD_SCRIPT}).` : 'DRY RUN: every guard, check, build and test, then a stop before the upload.');
+	if (!upload && decision.npmDry && !opts.dry) say('npm got --dry (or --dry-run) as its own flag.');
 	const { head } = guards(opts);
 	checksAndBuild();
 
 	step('Current production version (the roll-back target)');
 	const previous = readVersion();
 	if (previous) say(`Current version of the Worker: ${previous}`);
-	else if (opts.dry) say('WARNING: the read of the current version failed. A real deploy refuses at this step.');
+	else if (!upload) say('WARNING: the read of the current version failed. An upload run refuses at this step.');
 	else refuse('The read of the current version failed, so no roll-back target is known. Find the fault, then run again.');
 
-	if (!uploadAllowed(opts)) {
+	if (!upload) {
 		say(`\nDRY RUN PASSED for ${head}${opts.rehearse ? ' (rehearsal)' : ''}. The script stops before wrangler deploy. Nothing is uploaded.`);
+		if (opts.rehearse) say('A rehearsal does not compare HEAD with origin/main, so its result allows no upload.');
+		else say(`To upload this commit, after Fabio's go-ahead, run in web/ or in the repo root: npm run ${UPLOAD_SCRIPT}`);
 		return;
 	}
 

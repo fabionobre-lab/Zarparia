@@ -20,13 +20,18 @@ Every Cloudflare deploy runs from Fabio's PC with his wrangler sign-in. No
 Cloudflare token is in GitHub (D-DEPLOY 1, 2026-11-13). A push deploys
 nothing: `.github/workflows/deploy.yml` ("Verify Zarparia") runs svelte-check,
 the build and vitest on every branch. A deploy needs Fabio's go-ahead in the
-session. Deploy with `cd web && npm run deploy` as a single command. Never run
-a bare `npx wrangler deploy` from the repo root. The root CLAUDE.md tells why.
-`npm run deploy` runs `scripts/deploy.mjs`. It refuses a dirty tree, HEAD other
-than `origin/main`, the wrong Node, a Cloudflare token and a sign-in to another
-account. Then it runs check, build, test and the remote D1 migration check,
-`wrangler deploy` and a smoke check of `/api/health`. `npm run deploy:check`
-runs the same steps but stops before `wrangler deploy`.
+session. Only `npm run deploy:upload` uploads to production (D1 of relay #36,
+2026-12-08). Run it in `web/` or in the repo root, where the wrapper passes it
+to `web/`. Never run a bare `npx wrangler deploy` from the repo root. The root
+CLAUDE.md tells why.
+`npm run deploy:upload` runs `scripts/deploy.mjs --upload`. It refuses a dirty
+tree, HEAD other than `origin/main`, the wrong Node, a Cloudflare token and a
+sign-in to another account. Then it runs check, build, test and the remote D1
+migration check, `wrangler deploy --strict` and a smoke check of
+`/api/health`. `--upload` from any other script, or with `--dry`,
+`--rehearse` or `--test-account`, refuses. `npm run deploy` and
+`npm run deploy:check` run the same steps but stop before `wrangler deploy`
+and print the upload command.
 
 ## Architecture map
 

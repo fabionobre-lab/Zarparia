@@ -5,6 +5,7 @@
   "scripts": {
     "deploy": "npm --prefix web run deploy --",
     "deploy:check": "npm --prefix web run deploy:check --",
+    "deploy:upload": "npm --prefix web run deploy:upload --",
     "build": "npm --prefix web run build",
     "dev": "npm --prefix web run dev",
     "preview": "npm --prefix web run preview",
