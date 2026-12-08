@@ -12,12 +12,16 @@
 //       wrangler deploy and the smoke check of /api/health. The script
 //       uploads only when it gets --upload AND npm_lifecycle_event is
 //       deploy:upload. --upload from any other place refuses at the start.
+//       Limit: the check proves the npm script name, not the tool. A person
+//       who sets npm_lifecycle_event by hand, or yarn or pnpm, also passes
+//       it. That needs a deliberate act, and every guard still applies.
 //   npm run deploy                  (the same as: npm run deploy:check)
 //   npm run deploy:check            (the same as: npm run deploy -- --dry)
 //       Every guard, check, build, test and the D1 migration check. It stops
 //       before wrangler deploy, uploads nothing and prints the upload command.
-// From the repo root, the wrapper `npm run <script> -- <flags>` passes the
-// same flags on (root package.json ends each call with --).
+// From the repo root, the wrapper entries deploy, deploy:check and
+// deploy:upload pass the same flags on (each ends with --). The other root
+// entries do not.
 //
 //   npm run deploy -- --dry --rehearse
 //       A dry run, but HEAD is not compared with origin/main. For a test of
@@ -26,12 +30,14 @@
 //       A dry run, but the sign-in must hold <id>. For a test of the account
 //       refusal.
 // An upload run refuses when --dry, --rehearse or --test-account comes with
-// it, or when npm holds npm_config_dry_run or npm_config_dry.
+// it, or when npm holds npm_config_dry_run or npm_config_dry (any value, any
+// letter case).
 //
-// If npm takes a flag of this script as its own flag, the run is a dry run
-// (lost --dry) or refuses (lost --rehearse, --test-account or --upload). A
-// mistyped flag before `--`, which npm turns into an npm_config_ name that
-// npm does not know (for example --dryrun), also refuses.
+// If npm takes a flag of this script as its own flag (any value): a lost
+// --dry gives a dry run, and in an upload run it refuses. A lost --rehearse,
+// --test-account or --upload refuses. An npm_config_ name that npm does not
+// list as its setting also refuses: it can be a mistyped flag before `--`
+// (for example --dryrun), or a value of an .npmrc file or a shell variable.
 //
 // The order of the guards: folder, working tree (also hidden edits), Node,
 // token or redirect in the shell, token in web/.env*, HEAD equals origin/main,
@@ -81,9 +87,9 @@ export const UPLOAD_SCRIPT = 'deploy:upload';
  * place or with another mode.
  */
 export function runDecision(opts, env) {
-	const npmDry = isSet(env?.npm_config_dry_run) || isSet(env?.npm_config_dry);
+	const npmDry = isHeld(env, 'npm_config_dry_run') || isHeld(env, 'npm_config_dry');
 	if (!opts.upload) return { upload: false, refusal: null, npmDry };
-	if (env?.npm_lifecycle_event !== UPLOAD_SCRIPT) {
+	if (envValue(env, 'npm_lifecycle_event') !== UPLOAD_SCRIPT) {
 		return { upload: false, refusal: `--upload works only through the npm script ${UPLOAD_SCRIPT}. For an upload, after Fabio's go-ahead, run: npm run ${UPLOAD_SCRIPT}`, npmDry };
 	}
 	const extra = [opts.dry && '--dry', opts.rehearse && '--rehearse', opts.testAccount && '--test-account'].filter(Boolean);
@@ -132,7 +138,23 @@ export function redirectEnvRefusal(env) {
 	return `${names.join(' and ')} is set in this shell. It sends wrangler to another environment or API host. Remove the variable and run again.`;
 }
 
-const isSet = (v) => v !== undefined && v !== '' && !/^(false|0)$/i.test(String(v));
+/**
+ * The value of an environment name, found without letter case, or undefined.
+ * Windows reads names without case. On Linux and macOS a name such as
+ * NPM_CONFIG_DRY_RUN must count too.
+ */
+export function envValue(env, name) {
+	const want = name.toLowerCase();
+	const key = Object.keys(env ?? {}).find((k) => k.toLowerCase() === want);
+	return key === undefined ? undefined : env[key];
+}
+
+/**
+ * A name counts when it is present, with any value. npm exports only values
+ * that differ from its defaults, so `--upload=false` or `--dry=false` before
+ * `--` also counts.
+ */
+const isHeld = (env, name) => envValue(env, name) !== undefined;
 
 /**
  * npm can take a flag of this script as its own flag and not pass it on.
@@ -140,25 +162,31 @@ const isSet = (v) => v !== undefined && v !== '' && !/^(false|0)$/i.test(String(
  * --rehearse or --test-account refuses, because its meaning is unclear.
  */
 export function npmLostFlags(env) {
-	if (isSet(env?.npm_config_upload)) {
+	if (isHeld(env, 'npm_config_upload')) {
 		return { dry: true, refusal: 'npm took --upload as its own setting, so this script did not get it. For an upload, after Fabio\'s go-ahead, run: npm run deploy:upload' };
 	}
-	const lost = ['npm_config_rehearse', 'npm_config_test_account'].filter((n) => isSet(env?.[n]));
+	const lost = ['npm_config_rehearse', 'npm_config_test_account'].filter((n) => isHeld(env, n));
 	if (lost.length > 0) {
 		return { dry: true, refusal: `npm took a flag of this script as its own flag (${lost.join(', ')}). Put the flags after --, for example: npm run deploy -- --dry --rehearse` };
 	}
-	return { dry: isSet(env?.npm_config_dry_run) || isSet(env?.npm_config_dry), refusal: null };
+	return { dry: isHeld(env, 'npm_config_dry_run') || isHeld(env, 'npm_config_dry'), refusal: null };
 }
 
 /** npm sets these by itself, and `npm config ls -l` does not list them. */
 const NPM_INTERNAL_NAMES = new Set(['global_prefix', 'local_prefix', 'npm_version', 'node_gyp']);
+/**
+ * npm settings that `npm config ls` hides: the list `protected` in npm's
+ * lib/commands/config.js (npm 11.9.0). npm still exports them as npm_config_.
+ */
+const NPM_PROTECTED_NAMES = new Set(['auth', 'authtoken', 'certfile', 'email', 'keyfile', 'password', 'username']);
 /** The flags of this script. npmLostFlags handles them when npm eats them. */
 const SCRIPT_FLAG_NAMES = new Set(['dry', 'dry_run', 'rehearse', 'test_account', 'upload']);
 
 /**
  * A mistyped flag before `--` (for example `npm run deploy --dryrun`) becomes
  * npm_config_<name>, and the script gets no flag. So every npm_config_ name
- * (lowercase, without the prefix) that npm does not know is such a flag.
+ * (lowercase, without the prefix) that npm does not list can be such a flag.
+ * It can also be a value of an .npmrc file or a shell variable.
  * `knownKeys` is the key list of `npm config ls -l --json`. Gives [] when no
  * name needs a check, and null when a check is necessary but the list is missing.
  */
@@ -166,7 +194,7 @@ export function unknownNpmNames(env, knownKeys) {
 	const names = Object.keys(env ?? {})
 		.filter((k) => /^npm_config_/i.test(k))
 		.map((k) => k.slice('npm_config_'.length).toLowerCase())
-		.filter((n) => !SCRIPT_FLAG_NAMES.has(n) && !NPM_INTERNAL_NAMES.has(n));
+		.filter((n) => !SCRIPT_FLAG_NAMES.has(n) && !NPM_INTERNAL_NAMES.has(n) && !NPM_PROTECTED_NAMES.has(n));
 	if (names.length === 0) return [];
 	if (!knownKeys) return null;
 	const known = new Set([...knownKeys].map((k) => String(k).replace(/-/g, '_').toLowerCase()));
@@ -178,8 +206,15 @@ export function unknownNpmRefusal(unknown) {
 		return 'The list of npm settings (`npm config ls -l --json --workspaces=false`) cannot be read, so a mistyped flag cannot be found. Run `npm config ls -l --json --workspaces=false` to see why, then run again.';
 	}
 	if (unknown.length === 0) return null;
-	const flags = unknown.map((n) => `--${n.replace(/_/g, '-')}`).join(' and ');
-	return `npm took ${flags} as its own setting, so this script did not get it. Is it a mistyped flag? Put the flags of this script after --, for example: npm run deploy -- --dry`;
+	const vars = unknown.map((n) => `npm_config_${n}`).join(', ');
+	const first = unknown[0];
+	return [
+		`The environment holds ${vars}, and npm does not list ${unknown.length === 1 ? 'this name' : 'these names'} as its settings.`,
+		`It can be a mistyped flag before -- (for example --${first.replace(/_/g, '-')}), which npm took as its own setting.`,
+		'It can also come from an .npmrc file or from a shell variable.',
+		`To find it: npm config get ${first.replace(/_/g, '-')}. In PowerShell: Get-ChildItem Env:npm_config_*. In Git Bash: env | grep -i npm_config_`,
+		'If it is a flag of this script, put it after --, for example: npm run deploy -- --dry. Else remove the setting, then run again.'
+	].join(' ');
 }
 
 /** Tracked files with assume-unchanged (lowercase tag) or skip-worktree (S) hide local edits. */

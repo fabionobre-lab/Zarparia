@@ -53,9 +53,11 @@ comes from).
 
 ### Rollback
 
+From the repo root (the same command that `scripts/deploy.mjs` prints):
+
 ```bash
-npx wrangler deployments list             # find the previous version-id
-npx wrangler rollback [version-id]        # revert the Worker to it
+node web/node_modules/wrangler/bin/wrangler.js deployments list --config web/wrangler.jsonc
+node web/node_modules/wrangler/bin/wrangler.js rollback <version-id> --config web/wrangler.jsonc
 ```
 
 `wrangler rollback` only reverts the **Worker code** — it does not touch D1.
