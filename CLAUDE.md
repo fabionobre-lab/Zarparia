@@ -38,9 +38,11 @@ repo being worked in, so cross-repo corrections do not propagate on their own.
   `main` too, deploys nothing: `.github/workflows/deploy.yml` is the workflow
   "Verify Zarparia" (svelte-check, build, vitest). A deploy needs Fabio's
   go-ahead in the session.
-- Deploy ONLY via `cd web && npm run deploy` as a single command. The Bash shell
-  resets to the repo root on every call (no config there), so the `cd web` must
-  ride along each time. Never run a bare `npx wrangler deploy` — from the root it
+- Upload ONLY via `npm run deploy:upload` (D1 of relay #36, 2026-12-08), in
+  `web/` or in the repo root, where the wrapper passes it to `web/`.
+  `npm run deploy` and `npm run deploy:check` run every guard, check and test,
+  then stop before the upload. The Bash shell resets to the repo root on every
+  call, and the root has no wrangler config. Never run a bare `npx wrangler deploy` — from the root it
   finds no config and drops into wrangler's setup wizard, which auto-answers "yes"
   non-interactively and scaffolds junk (root `wrangler.jsonc`, `.gitignore` edits)
   while trying to deploy the whole repo as static assets.

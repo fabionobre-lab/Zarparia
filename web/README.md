@@ -29,8 +29,11 @@ Other scripts: `npm run check` (typecheck), `npm run build`, `npm run preview`
 
 ```bash
 npm run db:migrate:remote        # first time / when migrations change
-npm run deploy                   # build + wrangler deploy
+npm run deploy:check             # guards, check, build, test; no upload
+npm run deploy:upload            # the same, then wrangler deploy and a smoke check
 ```
+
+`npm run deploy:upload` is the only command that uploads (see `CLAUDE.md`).
 
 Google login in production needs a Google OAuth **Web application** client with
 redirect URI `https://<host>/auth/callback/google`, then:
@@ -43,16 +46,18 @@ npx wrangler secret put GOOGLE_CLIENT_SECRET
 Never set `DEV_AUTH` in production (it would let anyone forge a session).
 
 **Deploy order matters:** always run `npm run db:migrate:remote` **before**
-`npm run deploy`. New Worker code can read columns/tables a pending migration
+`npm run deploy:upload`. New Worker code can read columns/tables a pending migration
 adds — deploying the Worker first breaks all requests (sign-ins included)
 until the migration lands (see LAUNCH_PLAN.md:84 for the incident this rule
 comes from).
 
 ### Rollback
 
+From the repo root (the same command that `scripts/deploy.mjs` prints):
+
 ```bash
-npx wrangler deployments list             # find the previous version-id
-npx wrangler rollback [version-id]        # revert the Worker to it
+node web/node_modules/wrangler/bin/wrangler.js deployments list --config web/wrangler.jsonc
+node web/node_modules/wrangler/bin/wrangler.js rollback <version-id> --config web/wrangler.jsonc
 ```
 
 `wrangler rollback` only reverts the **Worker code** — it does not touch D1.

@@ -3,7 +3,9 @@
   "private": true,
   "description": "Convenience wrapper: delegates deploy/build/dev/migrate to the SvelteKit app in web/. The real project lives in web/. This exists so `npm run <script>` from the repo root always runs in the right place (the Bash shell resets cwd to root each call), instead of misfiring wrangler from a config-less root.",
   "scripts": {
-    "deploy": "npm --prefix web run deploy",
+    "deploy": "npm --prefix web run deploy --",
+    "deploy:check": "npm --prefix web run deploy:check --",
+    "deploy:upload": "npm --prefix web run deploy:upload --",
     "build": "npm --prefix web run build",
     "dev": "npm --prefix web run dev",
     "preview": "npm --prefix web run preview",
